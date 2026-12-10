@@ -47,6 +47,19 @@ const DashboardPage = lazy(() =>
 const ModulePage = lazy(() =>
   import('./pages/ModulePages').then((module) => ({ default: module.ModulePage })),
 );
+const WorkflowListPage = lazy(() =>
+  import('./workflows/WorkflowListPage').then((module) => ({ default: module.WorkflowListPage })),
+);
+const WorkflowCreatePage = lazy(() =>
+  import('./workflows/WorkflowCreatePage').then((module) => ({
+    default: module.WorkflowCreatePage,
+  })),
+);
+const WorkflowEditorPage = lazy(() =>
+  import('./workflows/WorkflowEditorPage').then((module) => ({
+    default: module.WorkflowEditorPage,
+  })),
+);
 const OrganizationPage = lazy(() =>
   import('./pages/OrganizationPage').then((module) => ({ default: module.OrganizationPage })),
 );
@@ -127,7 +140,9 @@ export function App() {
             <Route path="dashboard" element={<DashboardPage />} />
             <Route path="profile" element={<ProfilePage />} />
             <Route element={<OrganizationGate />}>
-              <Route path="workflows" element={<ModulePage module="workflows" />} />
+              <Route path="workflows" element={<WorkflowListPage />} />
+              <Route path="workflows/new" element={<WorkflowCreatePage />} />
+              <Route path="workflows/:workflowId" element={<WorkflowEditorPage />} />
               <Route path="agents" element={<ModulePage module="agents" />} />
               <Route path="integrations" element={<ModulePage module="integrations" />} />
               <Route path="executions" element={<ModulePage module="executions" />} />

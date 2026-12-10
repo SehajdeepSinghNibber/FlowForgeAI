@@ -233,3 +233,32 @@ The API now also needs `CREDENTIALS_ENCRYPTION_KEYS` and `CREDENTIALS_ACTIVE_KEY
 - **11:** downgrading a plan must handle organizations above the new active-workflow limit.
 
 **Recommended commit:** `feat(workflows): add workflow domain, validation, versioning and activation API`
+
+## 2026-12-10 — Phase 06: Visual workflow builder
+
+**Assigned to:** Codex
+**Scope:** Build the React Flow editor on the Phase 05 workflow contracts. The backend remains the authority for validation, publishing, activation and execution.
+
+### Work completed
+
+- Added `@xyflow/react` to the web workspace and imported its stylesheet.
+- Replaced the workflow placeholder with organization-scoped list, search and pagination; workflow creation requires a real workspace from the API.
+- Added `/app/workflows/new` and `/app/workflows/:workflowId` routes under the existing auth and organization guards.
+- Built a grouped node library and a controlled React Flow canvas with drag/drop, connection handles, movement, selection and deletion.
+- Added configuration forms for manual, schedule and webhook triggers; HTTP requests; AI agents; conditions; delays; approvals; and outputs. HTTP auth is referenced by integration ID, with no credential field stored in workflow JSON.
+- Connected webhook endpoint creation and display to the existing webhook API, with one-time secret reveal/copy and admin-only rotation.
+- Added shared-contract conversion between React Flow state and `WorkflowDraft`. Saves retain node positions, IDs, connections, source handles, settings, retry/timeout values and per-node config; JSON editor fields block malformed JSON.
+- Wired optimistic draft save using `expectedRevision`, API validation with node/edge issue reporting, publish, activate and deactivate. Added stale-revision recovery guidance and viewer read-only behavior.
+- Added visual states for pending, running, completed, failed, skipped and waiting-for-approval nodes. No execution state is fabricated: the Phase 07 execution API is absent, so “Run now” remains disabled.
+- Updated README, architecture and product status notes, workflow API notes, and the web file map.
+
+### Verification
+
+- `npm run build --workspace=@flowforge/web` — passed (TypeScript and Vite production build).
+- No tests were added or run for this UI-only phase.
+
+### Remaining boundary
+
+Manual execution and real node-status updates require the Phase 07 execution API and event stream. AI-agent and integration validation also remains blocked until those domain APIs are implemented.
+
+**Recommended commit:** `feat(web): add API-backed React Flow workflow builder`

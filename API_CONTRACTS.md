@@ -118,6 +118,8 @@ Schemas and DTOs: `packages/shared/src/workflows/api.ts`; definition format: `AR
 
 Until later phases: activation records intent but **nothing fires yet** (Phase 7), the webhook URL answers 404 (Phase 7), and workflows that use `ai.agent` or an HTTP `integrationId` can be drafted but not published, because no agent (Phase 8) or integration (Phase 10) exists to authorize. Those phases pass a real `WorkflowReferences` to `createApp`.
 
+The Phase 06 web editor uses these same list, create, read, metadata update, draft, validate, publish, activate and deactivate contracts. Draft updates pass the loaded `revision` as `expectedRevision`; a `409` is surfaced as a stale-edit state and requires reloading before continuing. No execution request is sent from the editor because the execution API is not implemented yet.
+
 Also changed: `DELETE /orgs/:orgId/workspaces/:workspaceId` answers `409` while the workspace contains workflows.
 
 ## 5. Executions (Phase 7)

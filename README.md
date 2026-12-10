@@ -4,11 +4,11 @@ Multi-tenant SaaS platform for building, running and monitoring AI-powered workf
 Visual workflows, configurable AI agents, MCP tool integrations and a distributed, recoverable
 execution engine.
 
-> **Status: Phase 05 workflow backend implemented.** The API manages workflows: drafts, validation,
-> immutable published versions, activation, schedule metadata and webhook configuration. Nothing
-> executes yet: the engine arrives in Phase 07, the visual editor in Phase 06. The web app covers
-> accounts, organizations and the dashboard shell; its workflow, agent, execution, integration and
-> billing screens are still placeholders. See `PROJECT_BIBLE.md` for scope and
+> **Status: Phase 06 workflow builder implemented.** The web app creates and loads workflows,
+> configures the shared node types in React Flow, saves drafts with optimistic revisions, and calls
+> the backend to validate, publish, and activate them. Nothing executes yet: the engine and manual
+> execution API arrive in Phase 07. Agent, integration, execution-history, and billing screens are
+> still placeholders. See `PROJECT_BIBLE.md` for scope and
 > `IMPLEMENTATION_LOG.md` for progress.
 
 ## Repository layout
@@ -54,8 +54,10 @@ Open http://localhost:5173 to use the web app. Check `http://localhost:4000/read
 
 The web app uses browser routes for `/`, `/signup`, `/login`, `/forgot-password`, `/reset-password`,
 `/verify-email`, `/auth/callback`, `/invitations/accept`, `/organizations`, and the protected `/app/*`
-workspace. The current API supports account, profile, organization, workspace, member and invitation
-actions. Future product modules are present in navigation but remain read-only until their APIs ship.
+workspace. Workflow routes include `/app/workflows`, `/app/workflows/new`, and
+`/app/workflows/:workflowId`. The workflow editor stores workflow definitions and visual positions;
+backend validation, publishing, activation, and execution remain authoritative. Manual execution is
+disabled until the execution API ships. Other product modules remain read-only until their APIs ship.
 
 All email (verification, password reset, invitations) lands in the Mailpit inbox at http://localhost:8025.
 

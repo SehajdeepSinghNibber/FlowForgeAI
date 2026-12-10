@@ -5,6 +5,7 @@ import { App } from './App';
 import { AuthProvider } from './auth/AuthProvider';
 import { OrganizationProvider } from './auth/OrganizationProvider';
 import { ThemeProvider } from './components/ThemeProvider';
+import '@xyflow/react/style.css';
 import './index.css';
 
 const root = document.getElementById('root');

@@ -1,6 +1,6 @@
 # FlowForge AI — Architecture
 
-> Status: **Phases 02–05 implemented:** monorepo, shared packages, API and execution-worker foundations, local MongoDB RS and Redis (§14, §14b); authentication, OAuth (Passport), sessions, organizations, workspaces, RBAC, tenant isolation, audit logs (§10); routed React SPA wired to the Phase 03 APIs; workflow definitions, validation, versioning and activation (§6). The execution engine, agents, integrations, billing, analytics and realtime remain planned. Each phase must record changes and deviations in `IMPLEMENTATION_LOG.md`.
+> Status: **Phases 02–06 implemented:** monorepo, shared packages, API and execution-worker foundations, local MongoDB RS and Redis (§14, §14b); authentication, OAuth (Passport), sessions, organizations, workspaces, RBAC, tenant isolation and audit logs (§10); routed React SPA wired to the Phase 03 APIs; workflow definitions, validation, versioning and activation (§6); React Flow editor wired to workflow draft and lifecycle APIs. The execution engine and manual execution API, agents, integrations, billing, analytics and realtime remain planned. Each phase must record changes and deviations in `IMPLEMENTATION_LOG.md`.
 > Last updated: 2026-12-10
 
 ---
