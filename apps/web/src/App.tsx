@@ -1,101 +1,144 @@
-import { useEffect, useState } from 'react';
-import { readinessResponseSchema, type ReadinessResponse } from '@flowforge/shared';
+import { lazy, Suspense } from 'react';
+import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
+import { useAuth } from './auth/AuthProvider';
+import { useOrganization } from './auth/OrganizationProvider';
+import { Spinner } from './components/ui';
 
-type ReadinessState =
-  | { kind: 'loading' }
-  | { kind: 'loaded'; data: ReadinessResponse; checkedAt: Date }
-  | { kind: 'error'; message: string };
+const AppShell = lazy(() =>
+  import('./components/AppShell').then((module) => ({ default: module.AppShell })),
+);
+const {
+  LoginPage,
+  SignupPage,
+  ForgotPasswordPage,
+  ResetPasswordPage,
+  VerifyEmailPage,
+  OAuthCallbackPage,
+  AcceptInvitationPage,
+} = {
+  LoginPage: lazy(() =>
+    import('./pages/AuthPages').then((module) => ({ default: module.LoginPage })),
+  ),
+  SignupPage: lazy(() =>
+    import('./pages/AuthPages').then((module) => ({ default: module.SignupPage })),
+  ),
+  ForgotPasswordPage: lazy(() =>
+    import('./pages/AuthPages').then((module) => ({ default: module.ForgotPasswordPage })),
+  ),
+  ResetPasswordPage: lazy(() =>
+    import('./pages/AuthPages').then((module) => ({ default: module.ResetPasswordPage })),
+  ),
+  VerifyEmailPage: lazy(() =>
+    import('./pages/AuthPages').then((module) => ({ default: module.VerifyEmailPage })),
+  ),
+  OAuthCallbackPage: lazy(() =>
+    import('./pages/AuthPages').then((module) => ({ default: module.OAuthCallbackPage })),
+  ),
+  AcceptInvitationPage: lazy(() =>
+    import('./pages/AuthPages').then((module) => ({ default: module.AcceptInvitationPage })),
+  ),
+};
+const MarketingPage = lazy(() =>
+  import('./pages/MarketingPage').then((module) => ({ default: module.MarketingPage })),
+);
+const DashboardPage = lazy(() =>
+  import('./pages/DashboardPage').then((module) => ({ default: module.DashboardPage })),
+);
+const ModulePage = lazy(() =>
+  import('./pages/ModulePages').then((module) => ({ default: module.ModulePage })),
+);
+const OrganizationPage = lazy(() =>
+  import('./pages/OrganizationPage').then((module) => ({ default: module.OrganizationPage })),
+);
+const OrganizationSettingsPage = lazy(() =>
+  import('./pages/SettingsPages').then((module) => ({ default: module.OrganizationSettingsPage })),
+);
+const ProfilePage = lazy(() =>
+  import('./pages/SettingsPages').then((module) => ({ default: module.ProfilePage })),
+);
 
-/**
- * Fetches the API readiness report. /readyz answers 503 with a valid body when a dependency is
- * down, so the body is parsed regardless of status; anything unparseable means the API itself
- * is unreachable.
- */
-async function fetchReadiness(signal: AbortSignal): Promise<ReadinessResponse> {
-  const res = await fetch('/readyz', { signal });
-  const parsed = readinessResponseSchema.safeParse(await res.json().catch(() => null));
-  if (!parsed.success) throw new Error(`API unreachable (HTTP ${res.status})`);
-  return parsed.data;
+function AuthGate() {
+  const { status } = useAuth();
+  const location = useLocation();
+  if (status === 'loading')
+    return (
+      <div className="full-page-loading">
+        <Spinner label="Restoring your session" />
+      </div>
+    );
+  if (status === 'anonymous')
+    return (
+      <Navigate
+        to="/login"
+        replace
+        state={{ from: { pathname: location.pathname, search: location.search } }}
+      />
+    );
+  return <Outlet />;
 }
 
-/**
- * Phase 2 developer status screen proving the web → API → MongoDB/Redis path.
- * Replaced by the landing page and authenticated app shell in Phase 4.
- */
-export function App() {
-  const [state, setState] = useState<ReadinessState>({ kind: 'loading' });
-  const [refreshCount, setRefreshCount] = useState(0);
+function AccountSettingsRedirect() {
+  const location = useLocation();
+  return <Navigate to={`/app/profile${location.search}`} replace />;
+}
 
-  useEffect(() => {
-    const controller = new AbortController();
-    fetchReadiness(controller.signal)
-      .then((data) => setState({ kind: 'loaded', data, checkedAt: new Date() }))
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) return;
-        setState({ kind: 'error', message: err instanceof Error ? err.message : 'Request failed' });
-      });
-    return () => controller.abort();
-  }, [refreshCount]);
+function OrganizationGate() {
+  const { organization } = useOrganization();
+  return organization ? <Outlet /> : <Navigate to="/organizations" replace />;
+}
 
-  const refresh = () => {
-    setState({ kind: 'loading' });
-    setRefreshCount((count) => count + 1);
-  };
-
+function NotFoundPage() {
   return (
-    <main className="min-h-screen bg-zinc-950 px-6 py-16 text-zinc-100">
-      <div className="mx-auto max-w-xl">
-        <h1 className="text-2xl font-semibold tracking-tight">FlowForge AI</h1>
-        <p className="mt-1 text-sm text-zinc-400">Local development · system status</p>
-
-        <section className="mt-8 rounded-lg border border-zinc-800 bg-zinc-900 p-5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-medium text-zinc-300">API readiness</h2>
-            <button
-              type="button"
-              onClick={refresh}
-              disabled={state.kind === 'loading'}
-              className="rounded-md border border-zinc-700 px-3 py-1 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
-            >
-              {state.kind === 'loading' ? 'Checking…' : 'Refresh'}
-            </button>
-          </div>
-
-          {state.kind === 'error' && (
-            <p className="mt-4 text-sm text-red-400">
-              {state.message}. Start it with <code className="text-red-300">npm run dev:api</code>.
-            </p>
-          )}
-
-          {state.kind === 'loaded' && (
-            <>
-              <p className="mt-4 text-sm">
-                Status:{' '}
-                <span
-                  className={state.data.status === 'ready' ? 'text-emerald-400' : 'text-amber-400'}
-                >
-                  {state.data.status === 'ready' ? 'Ready' : 'Not ready'}
-                </span>
-              </p>
-              <ul className="mt-3 divide-y divide-zinc-800 text-sm">
-                {Object.entries(state.data.checks).map(([name, check]) => (
-                  <li key={name} className="flex items-center justify-between py-2">
-                    <span className="text-zinc-300">{name}</span>
-                    <span className={check.status === 'up' ? 'text-emerald-400' : 'text-red-400'}>
-                      {check.status === 'up'
-                        ? `up · ${check.latencyMs} ms`
-                        : `down · ${check.error ?? ''}`}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-              <p className="mt-3 text-xs text-zinc-500">
-                Checked {state.checkedAt.toLocaleTimeString()}
-              </p>
-            </>
-          )}
-        </section>
-      </div>
+    <main className="not-found-page">
+      <span className="not-found-code">404</span>
+      <h1>Page not found</h1>
+      <p>The page you’re looking for may have moved.</p>
+      <a className="button button-primary" href="/">
+        Return to FlowForge
+      </a>
     </main>
+  );
+}
+
+export function App() {
+  return (
+    <Suspense
+      fallback={
+        <div className="full-page-loading">
+          <Spinner label="Loading FlowForge" />
+        </div>
+      }
+    >
+      <Routes>
+        <Route path="/" element={<MarketingPage />} />
+        <Route path="/signup" element={<SignupPage />} />
+        <Route path="/login" element={<LoginPage />} />
+        <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+        <Route path="/reset-password" element={<ResetPasswordPage />} />
+        <Route path="/verify-email" element={<VerifyEmailPage />} />
+        <Route path="/auth/callback" element={<OAuthCallbackPage />} />
+        <Route path="/invitations/accept" element={<AcceptInvitationPage />} />
+
+        <Route element={<AuthGate />}>
+          <Route path="/organizations" element={<OrganizationPage />} />
+          <Route path="/settings/account" element={<AccountSettingsRedirect />} />
+          <Route path="/app" element={<AppShell />}>
+            <Route index element={<Navigate to="dashboard" replace />} />
+            <Route path="dashboard" element={<DashboardPage />} />
+            <Route path="profile" element={<ProfilePage />} />
+            <Route element={<OrganizationGate />}>
+              <Route path="workflows" element={<ModulePage module="workflows" />} />
+              <Route path="agents" element={<ModulePage module="agents" />} />
+              <Route path="integrations" element={<ModulePage module="integrations" />} />
+              <Route path="executions" element={<ModulePage module="executions" />} />
+              <Route path="usage" element={<ModulePage module="usage" />} />
+              <Route path="settings" element={<OrganizationSettingsPage />} />
+            </Route>
+          </Route>
+        </Route>
+
+        <Route path="*" element={<NotFoundPage />} />
+      </Routes>
+    </Suspense>
   );
 }

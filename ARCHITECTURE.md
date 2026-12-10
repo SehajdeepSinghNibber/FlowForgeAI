@@ -1,6 +1,6 @@
 # FlowForge AI — Architecture
 
-> Status: **Phase 03 implemented:** authentication, OAuth (Passport), sessions, organizations, workspaces, memberships, invitations, RBAC, tenant isolation, audit logs (§10). **Phase 02:** monorepo, `packages/shared`, `packages/server-core`, API and execution-worker foundations (connections, health, shutdown), web shell, local MongoDB RS + Redis (§14, §14b). Everything else below is still planned. Each phase must mark sections as implemented/changed and record deviations in `IMPLEMENTATION_LOG.md`.
+> Status: **Phases 03–04 implemented:** authentication, OAuth (Passport), sessions, organizations, workspaces, memberships, invitations, RBAC, tenant isolation, audit logs (§10), plus a routed, protected React SPA wired to the Phase 03 APIs. Workflow, agent, execution, integration, billing, analytics and runtime APIs remain planned. **Phase 02:** monorepo, shared packages, API and execution-worker foundations, local MongoDB RS and Redis (§14, §14b). Each phase must record changes and deviations in `IMPLEMENTATION_LOG.md`.
 > Last updated: 2026-12-10
 
 ---
@@ -45,7 +45,7 @@ graph TB
 
 | Deployable       | Path                       | Responsibility                                                                                                                                                                                                | Scales on              |
 | ---------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
-| Web              | `apps/web`                 | SPA: auth screens, dashboard, workflow editor, Agent Studio, integration hub, billing. No business logic beyond form validation.                                                                              | Static (CDN / nginx)   |
+| Web              | `apps/web`                 | React SPA: landing, account and OAuth flows, organization selection/settings, profile, dashboard shell, and routed workflow/agent/integration/execution/usage surfaces. Uses shared schemas and API contracts; product-domain screens remain unavailable until their APIs ship. | Static (CDN / nginx)   |
 | API              | `services/api`             | REST API, auth/OAuth, tenancy/RBAC, workflows, agents, integrations (OAuth connect), webhooks ingestion, billing/Razorpay, analytics queries, Socket.IO gateway, schedule registration. Writes outbox events. | CPU / RPS              |
 | Execution worker | `workers/execution-worker` | Outbox relay; workflow orchestration (`advance` jobs); non-AI node handlers (HTTP, condition, delay, approval, output); schedule fires; reconciler; dead-letter; notifications (Slack messages).              | Queue depth            |
 | AI worker        | `workers/ai-worker`        | AI agent nodes: LangGraph runtime, LangChain model calls, MCP client, token accounting, checkpointing.                                                                                                        | Queue depth (AI queue) |

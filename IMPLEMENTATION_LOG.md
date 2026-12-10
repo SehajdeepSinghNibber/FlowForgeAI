@@ -158,3 +158,31 @@ All Phase 3 runs used local Docker databases (`flowforge_test_*`, plus `flowforg
 - Frontend must implement the web routes the API redirects to: `/auth/callback`, `/login?error=`, `/settings/account`, `/verify-email`, `/reset-password`, `/forgot-password`, `/invitations/accept` (`API_CONTRACTS.md` §2).
 - SPA token handling: access token in memory, single-flight `POST /auth/refresh` (with `credentials: 'include'`) on load and on `TOKEN_EXPIRED`.
 - Git: repository initialized by the user (commit `c19f7fc`, remote `origin`). Phase 3 changes are uncommitted, pending review; `.env` and `prompts.md` verified untracked.
+
+## 2026-12-10 — Phase 04: Frontend foundation and dashboard shell
+
+**Assigned to:** Codex
+**Scope:** Replace the Phase 2 readiness screen with the first routed FlowForge web experience. Keep every account and organization action on the existing Phase 3 API and shared schemas.
+
+### Work completed
+
+- Added browser routes for the landing page, signup, login, OAuth callback, email verification, forgot/reset password, invitation acceptance, organization selection, dashboard, workflows, agents, integrations, execution history, usage/billing, organization settings and profile.
+- Added protected routes with the existing refresh-cookie session model: access tokens stay in memory, refresh tokens remain httpOnly cookies, and authenticated requests refresh and retry after an expired access token. No hardcoded user or fake sign-in state is used.
+- Connected registration, login, logout, password reset, email verification, Google/GitHub OAuth discovery and redirects, profile/password changes, identity linking, organization creation/selection, workspace CRUD creation, member listing, invitations and invitation revocation to implemented API routes.
+- Added organization and workspace overview using live API responses. Workflow, agent, integration, execution and billing areas show their delivery phase and do not invent list records, usage or plan values while their APIs are unavailable.
+- Added responsive desktop/mobile navigation, persistent light/dark theme selection, accessible form labels and button states, loading/error/success feedback, and reduced-motion handling.
+- Added `react-router-dom` and Radix icons. Added the `@flowforge/shared/api` export so the web API client can import base constants without pulling all Zod contracts into the initial bundle.
+- Updated `README.md`, `PROJECT_BIBLE.md`, `ARCHITECTURE.md`, `API_CONTRACTS.md` and `FILE_MAP.md`.
+
+### Build and tests
+
+- `npm run build -w @flowforge/web` — passed (TypeScript check and Vite production build).
+- No tests were added or run.
+- The production build splits route screens into separate chunks; the largest initial chunk is below the Vite 500 kB warning threshold.
+
+### Unresolved scope
+
+- Workflow, agent, execution, integration, billing and usage data remain unavailable until their planned API phases are implemented. Their pages intentionally show no fabricated data.
+- OAuth against live Google/GitHub credentials and a full browser sign-in against a running API were not exercised in this phase.
+
+**Recommended commit:** `feat(web): add routed SaaS frontend and auth flows`

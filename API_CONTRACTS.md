@@ -65,7 +65,7 @@ Schemas: `packages/shared/src/auth.ts`. All bodies are strict (unknown keys → 
 
 OAuth `error` codes (`OAUTH_ERROR_CODES` in shared): `oauth_cancelled`, `oauth_failed`, `oauth_state_invalid`, `oauth_provider_unavailable`, `oauth_email_unverified`, `account_link_required`, `identity_in_use`, `account_disabled`.
 
-Web routes the API redirects to (built in Phase 4): `/auth/callback`, `/login`, `/settings/account`, `/verify-email?token=`, `/reset-password?token=`, `/invitations/accept?token=`, `/forgot-password`.
+Web routes implemented in Phase 4 for API redirects: `/auth/callback`, `/login?error=`, `/settings/account`, `/verify-email?token=`, `/reset-password?token=`, `/invitations/accept?token=`, and `/forgot-password`. The SPA also provides `/signup`, `/organizations`, and protected `/app/*` routes for the dashboard shell, product modules, organization settings and profile. Workflow, agent, execution, integration and billing screens remain unavailable until those API phases ship.
 
 ## 3. Organizations, workspaces, members, invitations (✅ Phase 3)
 

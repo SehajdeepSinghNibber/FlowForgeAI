@@ -2,7 +2,7 @@
 
 > Single source of truth for FlowForge AI. Every Claude Code / Codex session must read this file, `ARCHITECTURE.md`, `IMPLEMENTATION_LOG.md` and `FILE_MAP.md` before changing anything.
 >
-> Status: **Phase 03 complete (authentication, OAuth, multi-tenancy).** Feature catalogue §3.1 and §3.2 are implemented in the API (no UI yet; that is Phase 4).
+> Status: **Phase 04 frontend foundation implemented.** Phase 03 authentication, OAuth and multi-tenancy APIs are connected to the routed web app. Workflow, agent, execution, integration, billing and analytics APIs remain planned for their later phases.
 > Last updated: 2026-12-10
 
 ---
@@ -262,7 +262,7 @@ Billing model: one Razorpay _order_ per 30-day period (not the Razorpay Subscrip
 | 01  | Project intelligence & master planning    | Claude Code         | —          | All 10 docs (this phase)                                                           |
 | 02  | Architecture & repository foundation      | Claude Code         | 01         | npm-workspace monorepo, shared packages, Compose (Mongo RS + Redis), health checks |
 | 03  | Auth, OAuth & multi-tenancy               | Claude Code         | 02         | Identity, orgs, workspaces, RBAC, tenant middleware                                |
-| 04  | Frontend foundation & dashboard shell     | Codex               | 03         | Routed, protected SaaS UI wired to real auth                                       |
+| 04  | Frontend foundation & dashboard shell     | Codex               | 03         | ✅ Responsive routed SaaS UI wired to real authentication, profile and organization APIs |
 | 05  | Workflow domain & graph model             | Claude Code         | 03         | Workflow CRUD, JSON schema, validation, versions                                   |
 | 06  | Visual workflow builder                   | Codex               | 04, 05     | React Flow editor                                                                  |
 | 07  | Redis/BullMQ distributed execution engine | Claude Code         | 05         | Queues, workers, outbox, retries, recovery                                         |

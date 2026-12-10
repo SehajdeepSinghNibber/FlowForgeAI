@@ -4,10 +4,12 @@ Multi-tenant SaaS platform for building, running and monitoring AI-powered workf
 Visual workflows, configurable AI agents, MCP tool integrations and a distributed, recoverable
 execution engine.
 
-> **Status: Phase 03: authentication, OAuth and multi-tenancy (API).** Email/password and
-> Google/GitHub sign-in, rotating sessions, organizations, workspaces, roles, invitations, tenant
-> isolation, rate limiting and audit logs are implemented and tested in the API. The web UI for
-> them arrives in Phase 4. See `PROJECT_BIBLE.md` for scope and `IMPLEMENTATION_LOG.md` for progress.
+> **Status: Phase 04 frontend foundation implemented.** The web app now includes public landing and
+> account flows, protected organization and profile pages, and a responsive SaaS shell. Authentication,
+> OAuth, organizations, workspaces, roles, invitations, tenant isolation, rate limiting and audit logs
+> are connected to the Phase 03 API. Workflow, agent, execution, integration and billing APIs remain
+> planned; their screens explain that status and do not display fabricated data. See `PROJECT_BIBLE.md`
+> for scope and `IMPLEMENTATION_LOG.md` for progress.
 
 ## Repository layout
 
@@ -48,7 +50,12 @@ npm run dev:execution-worker      # probes on http://localhost:9101
 npm run dev:web                   # http://localhost:5173 (proxies /api, /healthz, /readyz to the API)
 ```
 
-Open http://localhost:5173 to see the live readiness of the API and its dependencies.
+Open http://localhost:5173 to use the web app. Check `http://localhost:4000/readyz` for API and dependency readiness.
+
+The web app uses browser routes for `/`, `/signup`, `/login`, `/forgot-password`, `/reset-password`,
+`/verify-email`, `/auth/callback`, `/invitations/accept`, `/organizations`, and the protected `/app/*`
+workspace. The current API supports account, profile, organization, workspace, member and invitation
+actions. Future product modules are present in navigation but remain read-only until their APIs ship.
 
 All email (verification, password reset, invitations) lands in the Mailpit inbox at http://localhost:8025.
 
