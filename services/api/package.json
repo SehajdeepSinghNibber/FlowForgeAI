@@ -1,0 +1,28 @@
+{
+  "name": "@flowforge/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "FlowForge REST API and (from Phase 7) Socket.IO gateway",
+  "scripts": {
+    "dev": "tsx watch --conditions=development --env-file-if-exists=../../.env src/main.ts",
+    "build": "tsc -b tsconfig.build.json",
+    "start": "node --env-file-if-exists=../../.env dist/main.js",
+    "typecheck": "tsc -p tsconfig.json",
+    "clean": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@flowforge/server-core": "0.1.0",
+    "@flowforge/shared": "0.1.0",
+    "cors": "^2.8.6",
+    "express": "^5.3.0",
+    "helmet": "^9.0.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/supertest": "^7.2.1",
+    "supertest": "^7.3.2"
+  }
+}

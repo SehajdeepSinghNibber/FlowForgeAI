@@ -1,0 +1,85 @@
+# ---------- Private planning / AI-session notes (local only) ----------
+# Project documentation (README, PROJECT_BIBLE, ARCHITECTURE, ... ) IS committed.
+prompts.md
+prompts/
+*.local.md
+notes/
+scratch/
+CLAUDE.local.md
+
+# ---------- Secrets & environment ----------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+secrets/
+infra/k8s/**/secret*.yaml
+!infra/k8s/**/secret*.example.yaml
+kubeconfig*
+
+# ---------- Dependencies ----------
+node_modules/
+.npm/
+.pnpm-store/
+.yarn/
+
+# ---------- Build output ----------
+dist/
+build/
+out/
+*.tsbuildinfo
+.vite/
+apps/web/dist/
+
+# ---------- Tests & coverage ----------
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+tests/load/results/
+*.lcov
+
+# ---------- Logs ----------
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ---------- Local data (Docker volumes, DB dumps) ----------
+data/
+.docker-data/
+*.rdb
+*.aof
+dump/
+*.archive
+
+# ---------- Caches & temp ----------
+.cache/
+.eslintcache
+.prettiercache
+.turbo/
+tmp/
+temp/
+*.tmp
+
+# ---------- Editors / OS ----------
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- Claude Code local settings ----------
+.claude/settings.local.json

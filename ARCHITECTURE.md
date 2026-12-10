@@ -1,0 +1,329 @@
+# FlowForge AI — Architecture
+
+> Status: **Phase 02 implemented:** monorepo, `packages/shared`, `packages/server-core`, API and execution-worker foundations (connections, health, shutdown), web shell, local MongoDB RS + Redis (§14, §14b). Everything else below is still planned. Each phase must mark sections as implemented/changed and record deviations in `IMPLEMENTATION_LOG.md`.
+> Last updated: 2026-12-10
+
+---
+
+## 1. Architectural style
+
+A **modular monolith API + independently scalable workers**, not a fleet of micro-services. Rationale:
+
+- The domains (auth, orgs, workflows, agents, integrations, billing) share one tenant model and need transactional consistency (e.g. coupon reservation + order creation, workflow publish + outbox). Splitting them into network services would add distributed-transaction problems with no scaling benefit.
+- The parts with genuinely different scaling profiles are separated into their own deployables: **execution workers** (I/O-bound, queue-driven), **AI workers** (slow, token-bound, provider rate-limited) and the **MCP server** (tool boundary, holds decrypted credentials).
+- Every deployable can start, scale and fail independently and has its own health/readiness endpoints.
+
+Inside the API, modules communicate via direct function calls through each module's service file. Modules never reach into another module's Mongoose models directly; they call that module's service.
+
+## 2. System context
+
+```mermaid
+graph TB
+  user[Browser user] -->|HTTPS REST + Socket.IO| web[apps/web<br/>React SPA]
+  web -->|/api/v1, /socket.io| api[services/api<br/>Express + Socket.IO]
+  ext[GitHub / Slack / Razorpay<br/>webhooks] -->|HMAC-signed POST| api
+  api -->|Mongoose| mongo[(MongoDB<br/>replica set)]
+  api -->|outbox relay -> BullMQ| redis[(Redis)]
+  redis --> ew[workers/execution-worker]
+  redis --> aw[workers/ai-worker]
+  ew --> mongo
+  aw --> mongo
+  ew -->|pub/sub execution events| redis
+  aw -->|pub/sub execution events| redis
+  redis -->|subscribe| api
+  aw -->|MCP Streamable HTTP + service token| mcp[services/mcp-server]
+  mcp --> mongo
+  mcp -->|REST| gh[GitHub API]
+  mcp -->|REST| slack[Slack API]
+  aw -->|LangChain| llm[LLM providers<br/>Gemini / Groq]
+  ew -->|HTTP node| internet[External HTTP APIs]
+  api -->|Orders API, test mode| rzp[Razorpay]
+  api -->|SMTP| mail[Mail server / Mailpit]
+```
+
+## 3. Deployables and responsibilities
+
+| Deployable       | Path                       | Responsibility                                                                                                                                                                                                | Scales on              |
+| ---------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| Web              | `apps/web`                 | SPA: auth screens, dashboard, workflow editor, Agent Studio, integration hub, billing. No business logic beyond form validation.                                                                              | Static (CDN / nginx)   |
+| API              | `services/api`             | REST API, auth/OAuth, tenancy/RBAC, workflows, agents, integrations (OAuth connect), webhooks ingestion, billing/Razorpay, analytics queries, Socket.IO gateway, schedule registration. Writes outbox events. | CPU / RPS              |
+| Execution worker | `workers/execution-worker` | Outbox relay; workflow orchestration (`advance` jobs); non-AI node handlers (HTTP, condition, delay, approval, output); schedule fires; reconciler; dead-letter; notifications (Slack messages).              | Queue depth            |
+| AI worker        | `workers/ai-worker`        | AI agent nodes: LangGraph runtime, LangChain model calls, MCP client, token accounting, checkpointing.                                                                                                        | Queue depth (AI queue) |
+| MCP server       | `services/mcp-server`      | Official MCP SDK server(s): FlowForge internal tools, GitHub tools, Slack tools. Resolves and decrypts org credentials itself; enforces tool permissions; writes tool audit records.                          | CPU / RPS              |
+| MongoDB          | infra                      | Source of truth. Runs as a replica set (needed for transactions + change streams).                                                                                                                            | —                      |
+| Redis            | infra                      | BullMQ queues, pub/sub for realtime events, rate-limit counters. Not a source of truth.                                                                                                                       | —                      |
+
+### Shared packages
+
+| Package                  | Path                   | Contents                                                                                                                                                                                                            | Used by                       |
+| ------------------------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| `@flowforge/shared`      | `packages/shared`      | Isomorphic: Zod schemas, TS types, workflow definition schema, API DTOs, event/job payload schemas, role/permission matrix, error codes, plan definitions. No Node-only deps.                                       | web, api, workers, mcp-server |
+| `@flowforge/server-core` | `packages/server-core` | Node-only: env loading/validation, pino logger, `AppError` + error middleware, Mongo/Redis connection helpers, Mongoose models, BullMQ queue factory, credential encryption (AES-256-GCM), health endpoints helper. | api, workers, mcp-server      |
+
+Mongoose models live in `server-core` because the API, workers and MCP server read/write the same collections. **Ownership** (which deployable may write) is still enforced by convention and documented in `DATABASE_SCHEMA.md`.
+
+## 4. Planned repository layout
+
+```
+/
+├─ apps/web/                     React + Vite + Tailwind SPA
+├─ services/api/                 Express API (modules: auth, orgs, workflows, agents,
+│                                executions, integrations, webhooks, billing, analytics, realtime)
+├─ services/mcp-server/          MCP servers (flowforge, github, slack)
+├─ workers/execution-worker/     orchestration, node handlers, outbox relay, reconciler
+├─ workers/ai-worker/            LangGraph runtime, MCP client, token accounting
+├─ packages/shared/              isomorphic types + Zod schemas
+├─ packages/server-core/         Node infra + Mongoose models
+├─ infra/docker/                 Compose files, Mongo RS init
+├─ infra/k8s/                    Kubernetes manifests (Phase 13)
+├─ infra/observability/          Prometheus, Grafana (Phase 14)
+├─ tests/e2e/                    Playwright
+├─ tests/load/                   k6 scripts
+└─ *.md                          project documentation
+```
+
+API module layout (only files that are needed): `routes.ts` (Express router + Zod validation + RBAC guards), `service.ts` (business logic), optional `*.test.ts`. No repository/controller/DTO layering beyond that.
+
+## 5. Communication patterns
+
+| From → To                | Mechanism                                                                                              | Guarantees                                                    |
+| ------------------------ | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------- |
+| Web → API                | REST JSON over HTTPS, `Authorization: Bearer <access JWT>`; refresh via httpOnly cookie                | Request/response                                              |
+| Web ↔ API                | Socket.IO (auth by access JWT in handshake)                                                            | Best-effort; client refetches state over REST on (re)connect  |
+| API → workers            | **Transactional outbox** (`outbox_events`) → relay → BullMQ                                            | At-least-once; deterministic job IDs make duplicates harmless |
+| Worker → worker          | Worker commits DB state + outbox event in one transaction; relay enqueues next job                     | At-least-once                                                 |
+| Workers → API (realtime) | Redis pub/sub channel `ff:exec-events`                                                                 | Best-effort (UI only)                                         |
+| AI worker → MCP server   | MCP Streamable HTTP, short-lived service JWT carrying `orgId`, `executionId`, `agentId`, allowed tools | Request/response, audited                                     |
+| External → API           | Signed webhooks (GitHub, Razorpay, generic)                                                            | Verified + deduplicated via `processed_events`                |
+| Services → Mongo/Redis   | Drivers                                                                                                | —                                                             |
+
+### Why an outbox everywhere?
+
+A state change (execution created, node completed, approval granted) and the job that continues it must never diverge. Writing both in one Mongo transaction, then relaying, removes the "DB updated but job never enqueued" failure. The relay:
+
+1. Watches `outbox_events` via a **change stream** (low latency) and on startup sweeps `status: pending` rows (catch-up).
+2. Claims a row atomically (`findOneAndUpdate` pending → publishing, with lease expiry) so multiple relay instances are safe.
+3. Enqueues with a deterministic BullMQ `jobId`, then marks `published`.
+4. A crash between enqueue and mark → re-enqueue on lease expiry → same `jobId` → BullMQ ignores the duplicate; and handlers are idempotent anyway.
+
+### Reconciler (recovery)
+
+A repeatable job (every 60 s) finds executions in `running` whose last progress is older than a threshold and no live job exists, then re-derives ready nodes from persisted `node_runs` and writes outbox events. Because MongoDB holds the full execution state, any worker or Redis loss is recoverable.
+
+## 6. Workflow definition model (`schemaVersion: 1`)
+
+Stored on drafts and copied verbatim into immutable `workflow_versions`. Defined once as a Zod schema in `packages/shared`.
+
+```ts
+interface WorkflowDefinition {
+  schemaVersion: 1;
+  nodes: WorkflowNode[];
+  edges: WorkflowEdge[];
+}
+interface WorkflowNode {
+  id: string; // stable, unique within workflow, [a-zA-Z0-9_-]{1,64}
+  type: NodeType;
+  name: string;
+  position: { x: number; y: number }; // editor only, ignored by engine
+  config: NodeConfig; // discriminated by type, validated per type
+  retry?: { maxAttempts: number; backoffMs: number }; // bounded by plan
+  timeoutMs?: number;
+}
+interface WorkflowEdge {
+  id: string;
+  source: string; // node id
+  target: string; // node id
+  sourceHandle?: 'true' | 'false' | 'approved' | 'rejected'; // branching outputs
+}
+type NodeType =
+  | 'trigger.manual'
+  | 'trigger.schedule'
+  | 'trigger.webhook'
+  | 'action.http'
+  | 'ai.agent'
+  | 'logic.condition'
+  | 'logic.delay'
+  | 'human.approval'
+  | 'output';
+```
+
+Validation rules (server-side, Phase 5): exactly one trigger node; graph is a DAG (cycle detection via topological sort); every non-trigger node reachable from the trigger; edge endpoints exist; condition nodes have `true`/`false` handles only; approval nodes have `approved`/`rejected`; per-type config schema; referenced agents/integrations belong to the same org/workspace; limits (max 100 nodes, max 200 edges, config size).
+
+Data passing: each node's output is stored on its `node_run`. Node configs reference upstream data via templated expressions `{{ nodes.<nodeId>.output.<path> }}` and `{{ trigger.<path> }}`, resolved by the engine with a safe path lookup (no `eval`, no arbitrary JS).
+
+Execution ordering: a node becomes ready when all incoming edges' sources are `completed` (and the edge's handle matches the branch taken) or `skipped`. Nodes on untaken branches are marked `skipped`, propagating downstream.
+
+## 7. Execution lifecycle
+
+Statuses — execution: `queued → running → (waiting_approval ↔ running) → succeeded | failed | cancelled`, plus transient `cancelling`. Node run: `pending | running | completed | failed | skipped | waiting_approval | cancelled`.
+
+```mermaid
+sequenceDiagram
+  participant U as User / Trigger
+  participant A as API
+  participant M as MongoDB
+  participant R as Outbox relay
+  participant Q as BullMQ
+  participant EW as Execution worker
+  participant AW as AI worker
+  participant S as Socket.IO
+  U->>A: POST /workflows/:id/executions (Idempotency-Key)
+  A->>A: authz + quota check
+  A->>M: txn: insert execution (pinned versionId) + outbox(execution.start)
+  A-->>U: 202 {executionId}
+  R->>M: claim outbox row
+  R->>Q: add workflow-orchestration "advance" (jobId exec:advance:seq)
+  Q->>EW: advance job
+  EW->>M: compute ready nodes from node_runs
+  EW->>M: txn: insert node_runs(pending) + outbox(node.dispatch)
+  R->>Q: node-executions / ai-node-executions (jobId exec:node:attempt)
+  Q->>AW: AI node job
+  AW->>M: checkpoint + result + tokens, txn outbox(execution.advance)
+  AW-->>S: pub/sub node status
+  Q->>EW: advance ... until terminal
+  EW->>M: execution succeeded/failed
+  EW-->>S: pub/sub execution status
+```
+
+Retry semantics: BullMQ retries with exponential backoff up to the node's `maxAttempts`; each attempt increments `node_runs.attempt`. Before running, the handler checks the node run — if already `completed`, it returns the stored output (idempotent replay). External side-effects carry an idempotency key `"{executionId}:{nodeId}"` (HTTP `Idempotency-Key` header; MCP tool audit record checked before re-invocation). After final failure → node `failed`, execution `failed`, job copied to `dead-letter` queue.
+
+Cancellation: API sets `cancelling` + outbox event; workers check status before each node and pass an `AbortSignal` into HTTP/LLM calls; delayed jobs are removed; pending nodes → `cancelled`; execution → `cancelled`.
+
+Human approval: approval node (or a tool requiring approval) → node `waiting_approval`, `approvals` row created, execution `waiting_approval`. API `POST /approvals/:id/decision` (developer/admin) → txn update + outbox `execution.resume`. LangGraph resumes from its MongoDB checkpoint via `interrupt`/`Command({ resume })`.
+
+## 8. AI architecture (Phase 8)
+
+- One LangGraph graph per AI node run, compiled from the agent config: `agent` node (model with bound tools) ↔ `tools` node (MCP tool calls), with conditional edge on tool calls, limited by `maxSteps`.
+- Checkpointer: `@langchain/langgraph-checkpoint-mongodb` (collections `agent_checkpoints`, `agent_checkpoint_writes`), `thread_id = "{executionId}:{nodeId}"`.
+- Structured output: agent may declare an output Zod/JSON schema; output validated before it is stored and passed downstream; invalid → node retry/fail.
+- Token usage from LangChain `usage_metadata` recorded per node run and incremented on `usage_counters` atomically; quota checked before each model call.
+- Agents have no DB or shell access; the only side-effect channel is allowlisted MCP tools.
+- Multi-agent handoff (ADV): supervisor graph where agents are subgraphs.
+
+## 9. MCP architecture (Phase 9)
+
+```mermaid
+sequenceDiagram
+  participant AW as AI worker (MCP client)
+  participant MS as MCP server
+  participant DB as MongoDB
+  participant GH as GitHub API
+  AW->>MS: initialize (service JWT: org, exec, agent, allowedTools)
+  AW->>MS: tools/list
+  MS-->>AW: tools filtered by allowedTools + org integrations
+  AW->>MS: tools/call github.create_review_comment {args}
+  MS->>MS: verify JWT, validate args (Zod), check permission
+  alt tool requires approval and no approved record
+    MS-->>AW: result {status: approval_required, approvalId}
+  else allowed
+    MS->>DB: insert tool_invocations (started)
+    MS->>DB: load + decrypt org GitHub token (never returned)
+    MS->>GH: REST call
+    MS->>DB: tool_invocations (succeeded/failed)
+    MS-->>AW: sanitized result
+  end
+```
+
+Raw OAuth tokens never leave the MCP server. External MCP servers (ADV) are connected from the AI worker only if registered by an org admin and on the allowlist, with their credentials stored encrypted.
+
+## 10. Authentication flow (Phase 3)
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant A as API
+  participant G as Google/GitHub
+  B->>A: GET /auth/oauth/google/start
+  A-->>B: 302 to provider (state + PKCE verifier in signed, httpOnly, 10-min cookie)
+  B->>G: consent
+  G-->>B: 302 /auth/oauth/google/callback?code&state
+  B->>A: callback
+  A->>A: verify state cookie == state, exchange code (+PKCE)
+  A->>G: token + profile (Google ID token verified via JWKS)
+  A->>A: find auth_identity(provider, providerUserId)
+  alt exists -> login
+  else email matches existing user -> refuse auto-link, ask to log in and link from settings
+  else new user -> create user + identity
+  end
+  A-->>B: set refresh cookie, 302 to /app (access token fetched via /auth/refresh)
+```
+
+## 11. Payment and coupon flow (Phase 11)
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant A as API
+  participant M as MongoDB
+  participant RZ as Razorpay (test)
+  B->>A: POST /billing/orders {planId, couponCode?}
+  A->>M: txn: check eligibility, reserve coupon (unique partial index), compute amount in paise
+  A->>RZ: create order (amount, receipt)
+  A->>M: save payment_order(created) linked to reservation
+  A-->>B: {orderId, amount, discount, keyId(test)}
+  B->>RZ: test checkout
+  RZ-->>B: {payment_id, order_id, signature}
+  B->>A: POST /billing/verify
+  A->>A: HMAC-SHA256(order_id|payment_id, key_secret) timing-safe compare
+  A->>M: txn: order paid, redemption reserved->redeemed, subscription active, audit
+  RZ->>A: webhook payment.captured / payment.failed (signature verified, deduped)
+  A->>M: idempotent same transition / release reservation on failure
+```
+
+## 12. Realtime
+
+Workers publish `{orgId, executionId, type, payload}` to Redis channel `ff:exec-events`. Each API instance subscribes and emits to Socket.IO room `execution:{executionId}` / `org:{orgId}`. Joining a room is authorized server-side (membership + org match). Because pub/sub is lossy, the UI always loads authoritative state from REST and treats socket events as deltas.
+
+## 13. Deployment topology (Phase 13)
+
+```mermaid
+graph TB
+  ing[Ingress] --> websvc[web Service] --> webdep[web Deployment]
+  ing --> apisvc[api Service] --> apidep[api Deployment + HPA CPU]
+  apidep --> mongo[(mongo StatefulSet / managed)]
+  apidep --> redis[(redis StatefulSet / managed)]
+  ewdep[execution-worker Deployment + HPA] --> redis
+  ewdep --> mongo
+  awdep[ai-worker Deployment + HPA] --> redis
+  awdep --> mongo
+  awdep --> mcpsvc[mcp-server Service ClusterIP] --> mcpdep[mcp-server Deployment]
+  mcpdep --> mongo
+```
+
+MongoDB, Redis and the MCP server are ClusterIP-only (never exposed through ingress).
+
+## 14. Cross-cutting conventions (✅ implemented in Phase 2)
+
+- **Errors:** throw `AppError(code, message, {details, cause})` (`server-core/errors.ts`); HTTP status derives from the code. `services/api/src/middleware/error-handler.ts` is the only place errors become responses: `{ error: { code, message, details?, requestId } }`. `ZodError` → `VALIDATION_FAILED`, malformed JSON → `BAD_REQUEST`, > 1 MB → `PAYLOAD_TOO_LARGE`, anything else → generic `INTERNAL_ERROR` (logged with stack, message hidden). Codes live in `shared/errors.ts`.
+- **Logging:** pino JSON via `createLogger` (pretty in development); object first, message second; context via `logger.child(...)` (`requestId` today; `orgId`, `userId`, `executionId`, `nodeId` as they appear); secrets redacted by `REDACT_PATHS`. One access-log line per request; probe requests at `debug`.
+- **Request ids:** `x-request-id` reused if it matches `[A-Za-z0-9_-]{8,64}`, otherwise a UUID; echoed in response header and error bodies.
+- **Config:** each deployable extends `baseEnvSchema` and calls `parseEnv()` first; invalid config prints variable names (never values) and exits 1. Local dev loads root `.env` with Node's `--env-file-if-exists`; production injects env via ConfigMap/Secret.
+- **Connections:** `connectMongo` / `connectRedis` fail fast at startup; afterwards drivers reconnect automatically and readiness reports outages.
+- **Health:** `GET /healthz` (process alive, no I/O), `GET /readyz` (`runReadinessChecks`: Mongo + Redis pings in parallel, 2 s timeout each, 200/503). Workers serve the same contracts from a `node:http` server on their own port.
+- **Shutdown:** on SIGTERM stop accepting work, `worker.close()` (finish in-flight jobs up to a grace period), close DB/Redis, exit.
+
+## 14b. Phase 2 implementation notes
+
+- **Deployables present:** `apps/web`, `services/api`, `workers/execution-worker`. The AI worker and MCP server are **not** scaffolded yet; they would be empty copies of the worker foundation and are created in Phases 8 and 9.
+- **Workspace resolution:** each package's `exports` maps the `development` condition to `src/*.ts` and the default to `dist/*.js`. `tsx --conditions=development`, Vite and Vitest (whose defaults include `development` outside production) run TypeScript sources directly; production runs compiled `dist`. Backend builds use `tsc -b` project references (`tsconfig.build.json`); per-package `tsconfig.json` is `noEmit` for typechecking, including tests.
+- **TypeScript 6.0** (not 7.x): `typescript-eslint` 8.x supports `<6.1`.
+- **Local MongoDB** runs as single-node replica set `rs0` on host port 27018 with `directConnection=true` (the member advertises `localhost:27017` inside the container). Containerized services (Phase 13) will use a service hostname instead.
+- **Redis** uses `noeviction` (required by BullMQ) and AOF persistence.
+
+## 15. Technology decision record
+
+| Decision                                      | Alternatives considered                  | Reason                                                                                |
+| --------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------- |
+| Modular monolith API + separate workers       | Full micro-services                      | Transactional consistency across domains; scaling needs concentrated in workers       |
+| MongoDB replica set                           | Standalone Mongo                         | Multi-document transactions (outbox, coupon) and change streams require it            |
+| Transactional outbox + idempotent handlers    | Direct enqueue after write               | Prevents lost jobs on crash; Redis is not exactly-once                                |
+| JWT access + rotating refresh cookie          | Server sessions                          | Stateless API/Socket.IO auth across replicas; refresh reuse detection limits theft    |
+| Direct OAuth with `jose`                      | Passport.js                              | Two providers only; full control of state/PKCE/linking rules without session coupling |
+| Argon2id                                      | bcrypt                                   | Memory-hard, current OWASP recommendation                                             |
+| MCP server owns third-party credentials       | Pass tokens to AI worker                 | Tokens never enter LLM context or AI worker memory                                    |
+| Razorpay Orders API, one order per period     | Razorpay Subscriptions                   | Simpler, fully testable in test mode                                                  |
+| Socket.IO inside API                          | Separate realtime service                | Avoids another deployable; can be split later if needed                               |
+| Gemini + Groq providers                       | OpenAI/Anthropic                         | Credentials already provisioned in `.env`; provider layer is swappable via LangChain  |
+| TS sources via `development` export condition | Build packages before dev / path aliases | No build step in dev, one resolution rule for tsx, Vite and Vitest; prod uses `dist`  |
+| Hand-written request logging middleware       | `pino-http`                              | ~20 lines; avoids another dependency                                                  |
+| Worker probes on `node:http`                  | Express in workers                       | Workers need two GET routes only                                                      |

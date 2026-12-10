@@ -1,0 +1,44 @@
+{
+  "name": "flowforge-ai",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "FlowForge AI — multi-tenant AI workflow automation platform",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "services/*",
+    "workers/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:api": "npm run dev -w @flowforge/api",
+    "dev:execution-worker": "npm run dev -w @flowforge/execution-worker",
+    "dev:web": "npm run dev -w @flowforge/web",
+    "infra:up": "docker compose -f infra/docker/compose.dev.yml up -d --wait",
+    "infra:down": "docker compose -f infra/docker/compose.dev.yml down",
+    "build": "tsc -b packages/shared/tsconfig.build.json packages/server-core/tsconfig.build.json services/api/tsconfig.build.json workers/execution-worker/tsconfig.build.json && npm run build -w @flowforge/web",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run --project unit",
+    "test:integration": "vitest run --project integration",
+    "clean": "npm run clean --workspaces --if-present"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.4",
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.2.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.2",
+    "tsx": "^4.23.15",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.75.0",
+    "vitest": "^5.1.2"
+  }
+}

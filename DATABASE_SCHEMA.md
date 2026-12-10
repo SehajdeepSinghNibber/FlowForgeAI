@@ -1,0 +1,280 @@
+# FlowForge AI — Database Schema
+
+> Status: **Planned.** No collections exist yet (Phase 2 only connects and pings). The phase that implements a collection must update this file to match the real Mongoose model.
+> Database: MongoDB (replica set `rs0`), accessed via Mongoose. Models live in `packages/server-core`.
+
+## Conventions
+
+- `_id`: ObjectId. Timestamps `createdAt` / `updatedAt` on every collection (Mongoose `timestamps: true`) unless noted.
+- **Tenant key first:** every tenant-owned document carries `orgId` (and `workspaceId` where applicable); every compound index used by tenant queries starts with `orgId`. Queries without `orgId` on tenant collections are a bug.
+- Secrets/tokens are never stored in plaintext: one-way hashes (SHA-256) for lookup tokens, Argon2id for passwords, AES-256-GCM (`{ciphertext, iv, tag, keyId}`) for credentials that must be recovered.
+- Money: integer **paise** (`amountPaise`), currency `INR`.
+- **Owner** = the only deployable allowed to write. Others may read.
+
+---
+
+## 1. Identity (owner: API `auth` module)
+
+### `users`
+
+| Field           | Type                   | Notes                                 |
+| --------------- | ---------------------- | ------------------------------------- |
+| email           | string                 | lowercase, trimmed                    |
+| emailVerifiedAt | Date?                  |                                       |
+| passwordHash    | string?                | Argon2id; absent for OAuth-only users |
+| name, avatarUrl | string?                |                                       |
+| status          | `active` \| `disabled` |                                       |
+| lastLoginAt     | Date?                  |                                       |
+
+Indexes: `{email: 1}` unique.
+
+### `auth_identities`
+
+OAuth identities linked to a user.
+
+| Field          | Type                              |
+| -------------- | --------------------------------- |
+| userId         | ObjectId → users                  |
+| provider       | `google` \| `github`              |
+| providerUserId | string                            |
+| email          | string? (as reported by provider) |
+| emailVerified  | boolean                           |
+
+Indexes: `{provider: 1, providerUserId: 1}` unique; `{userId: 1}`.
+
+### `sessions`
+
+Refresh-token families (one per device login).
+
+| Field               | Type     | Notes                            |
+| ------------------- | -------- | -------------------------------- |
+| userId              | ObjectId |                                  |
+| familyId            | string   | stays constant across rotations  |
+| currentTokenHash    | string   | SHA-256 of current refresh token |
+| previousTokenHashes | string[] | reuse of any → revoke family     |
+| userAgent, ip       | string?  |                                  |
+| expiresAt           | Date     | absolute lifetime (30 d)         |
+| revokedAt           | Date?    |                                  |
+
+Indexes: `{currentTokenHash: 1}` unique; `{userId: 1}`; TTL `{expiresAt: 1}` (expireAfterSeconds 0).
+
+### `email_tokens`
+
+| Field     | Type                               |
+| --------- | ---------------------------------- |
+| userId    | ObjectId                           |
+| purpose   | `verify_email` \| `reset_password` |
+| tokenHash | string                             |
+| expiresAt | Date                               |
+| usedAt    | Date?                              |
+
+Indexes: `{tokenHash: 1}` unique; TTL `{expiresAt: 1}`.
+
+## 2. Tenancy (owner: API `orgs` module)
+
+### `organizations`
+
+`name`, `slug` (unique), `createdBy` (userId), `planId` (denormalized from subscription for fast quota checks).
+Indexes: `{slug: 1}` unique.
+
+### `workspaces`
+
+`orgId`, `name`, `slug`. Indexes: `{orgId: 1, slug: 1}` unique.
+
+### `memberships`
+
+`orgId`, `userId`, `role` (`admin` | `developer` | `viewer`), `invitedBy?`.
+Indexes: `{orgId: 1, userId: 1}` unique; `{userId: 1}`.
+Invariant: each org keeps ≥ 1 admin (enforced in service, inside a transaction).
+
+### `invitations`
+
+`orgId`, `email`, `role`, `tokenHash`, `invitedBy`, `expiresAt`, `acceptedAt?`, `revokedAt?`.
+Indexes: `{tokenHash: 1}` unique; `{orgId: 1, email: 1}`; TTL `{expiresAt: 1}`.
+
+## 3. Workflows (owner: API `workflows` module)
+
+### `workflows`
+
+| Field                | Type                          | Notes                                              |
+| -------------------- | ----------------------------- | -------------------------------------------------- |
+| orgId, workspaceId   | ObjectId                      |                                                    |
+| name, description    | string                        |                                                    |
+| draft                | WorkflowDefinition            | see ARCHITECTURE §6                                |
+| activeVersionId      | ObjectId? → workflow_versions |                                                    |
+| isActive             | boolean                       |                                                    |
+| latestVersion        | number                        |                                                    |
+| createdBy, updatedBy | ObjectId                      |                                                    |
+| deletedAt            | Date?                         | soft delete (executions keep referencing versions) |
+
+Indexes: `{orgId: 1, workspaceId: 1, updatedAt: -1}`; `{orgId: 1, isActive: 1}`.
+
+### `workflow_versions` (immutable)
+
+`orgId`, `workflowId`, `version` (int), `definition`, `publishedBy`, `checksum` (sha256 of canonical definition).
+Indexes: `{workflowId: 1, version: 1}` unique; `{orgId: 1, workflowId: 1}`.
+
+### `webhook_triggers`
+
+`orgId`, `workflowId`, `publicId` (random, used in URL), `secret` (encrypted, for HMAC), `isEnabled`.
+Indexes: `{publicId: 1}` unique; `{orgId: 1, workflowId: 1}`.
+
+Schedules are stored on the trigger node config inside the version; the live BullMQ job scheduler id is `schedule:{workflowId}` (see EVENT_CONTRACTS).
+
+## 4. Agents (owner: API `agents` module)
+
+### `agents`
+
+`orgId`, `workspaceId`, `name`, `description`, `instructions`, `model` `{provider, name}`, `temperature`, `maxOutputTokens`, `tools` `[{server, tool, requiresApproval}]`, `memory` `{mode: 'none'|'execution'|'thread'}`, `limits` `{maxSteps, maxTokensPerRun, timeoutMs}`, `outputSchema?` (JSON Schema), `createdBy`, `deletedAt?`.
+Indexes: `{orgId: 1, workspaceId: 1, name: 1}` unique (partial: not deleted).
+
+### `agent_checkpoints`, `agent_checkpoint_writes`
+
+Managed by `@langchain/langgraph-checkpoint-mongodb` (owner: AI worker). `thread_id = "{executionId}:{nodeId}"`. Schema defined by the library; a TTL/cleanup job removes checkpoints of terminal executions older than 30 days.
+
+## 5. Executions (owner: workers; API creates the initial record and handles cancel/approval transitions)
+
+### `executions`
+
+| Field                              | Type                                                                          | Notes                                                         |
+| ---------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| orgId, workspaceId, workflowId     | ObjectId                                                                      |                                                               |
+| workflowVersionId, workflowVersion | ObjectId, number                                                              | pinned at creation                                            |
+| trigger                            | `{type: manual\|schedule\|webhook, actorUserId?, payload}`                    | payload size-limited                                          |
+| idempotencyKey                     | string                                                                        | client header / `schedule:{wf}:{ts}` / `webhook:{deliveryId}` |
+| status                             | `queued\|running\|waiting_approval\|cancelling\|cancelled\|succeeded\|failed` |                                                               |
+| priority                           | number                                                                        |                                                               |
+| error                              | `{code, message, nodeId?}`?                                                   |                                                               |
+| tokenUsage                         | `{input, output, total}`                                                      |                                                               |
+| advanceSeq                         | number                                                                        | monotonic, used in deterministic job ids                      |
+| lastProgressAt                     | Date                                                                          | reconciler uses this                                          |
+| startedAt, finishedAt              | Date?                                                                         |                                                               |
+| durationMs                         | number?                                                                       |                                                               |
+
+Indexes: `{orgId: 1, idempotencyKey: 1}` unique; `{orgId: 1, createdAt: -1}`; `{orgId: 1, workflowId: 1, createdAt: -1}`; `{orgId: 1, status: 1}`; `{status: 1, lastProgressAt: 1}` (reconciler).
+
+### `node_runs`
+
+`orgId`, `executionId`, `nodeId`, `nodeType`, `status` (`pending|running|completed|failed|skipped|waiting_approval|cancelled`), `attempt`, `input` (resolved, redacted), `output`, `error`, `tokenUsage?`, `startedAt`, `finishedAt`, `durationMs`.
+Indexes: `{executionId: 1, nodeId: 1}` unique; `{orgId: 1, executionId: 1}`.
+
+### `execution_logs`
+
+`orgId`, `executionId`, `nodeId?`, `level`, `message`, `data?` (redacted), `ts`.
+Indexes: `{orgId: 1, executionId: 1, ts: 1}`; TTL on `ts` per plan retention (default 30 d).
+
+### `approvals`
+
+`orgId`, `executionId`, `nodeId`, `kind` (`node` | `tool_call`), `summary`, `payload` (what will happen), `status` (`pending|approved|rejected|expired`), `decidedBy?`, `decidedAt?`, `comment?`, `expiresAt`.
+Indexes: `{orgId: 1, status: 1, createdAt: -1}`; `{executionId: 1, nodeId: 1, kind: 1}`.
+
+## 6. Messaging infrastructure
+
+### `outbox_events` (writers: API + workers; claimer: relay)
+
+`type`, `payload`, `jobId` (deterministic), `status` (`pending|publishing|published|failed`), `attempts`, `leaseUntil?`, `publishedAt?`, `lastError?`.
+Indexes: `{status: 1, createdAt: 1}`; `{jobId: 1}` unique; TTL on `publishedAt` (7 d).
+
+### `processed_events` (inbound dedupe)
+
+`source` (`github|razorpay|webhook:{publicId}|slack`), `eventId` (delivery id / event id), `receivedAt`.
+Indexes: `{source: 1, eventId: 1}` unique; TTL on `receivedAt` (14 d).
+
+## 7. Integrations & MCP (owner: API `integrations`; MCP server reads/decrypts credentials and writes audit)
+
+### `integrations`
+
+`orgId`, `provider` (`github|slack|google|custom_api|mcp_external`), `displayName`, `status` (`connected|expired|revoked|error`), `scopes[]`, `externalAccount` `{id, login/team}`, `connectedBy`, `lastUsedAt?`, `config` (non-secret, e.g. base URL for custom API / MCP URL).
+Indexes: `{orgId: 1, provider: 1, 'externalAccount.id': 1}` unique.
+
+### `integration_credentials`
+
+`orgId`, `integrationId` (unique), `accessToken` (encrypted), `refreshToken?` (encrypted), `expiresAt?`, `keyId`, `rotatedAt?`.
+Indexes: `{integrationId: 1}` unique; `{orgId: 1}`.
+Never selected by default (`select: false`), never serialized to API responses.
+
+### `tool_invocations` (audit)
+
+`orgId`, `executionId?`, `nodeId?`, `agentId?`, `userId?`, `server`, `tool`, `idempotencyKey`, `argsRedacted`, `status` (`started|succeeded|failed|approval_required|denied`), `approvalId?`, `error?`, `durationMs`.
+Indexes: `{orgId: 1, createdAt: -1}`; `{idempotencyKey: 1}` unique.
+
+## 8. Billing (owner: API `billing`)
+
+Plans are static code (`packages/shared/plans.ts`) — no collection.
+
+### `subscriptions`
+
+`orgId` (unique), `planId` (`free|pro|team`), `status` (`active|past_due|expired`), `currentPeriodStart`, `currentPeriodEnd`, `lastPaymentOrderId?`.
+
+### `payment_orders`
+
+| Field                                       | Notes                     |
+| ------------------------------------------- | ------------------------- |
+| orgId, userId                               | payer                     |
+| planId                                      |                           |
+| razorpayOrderId                             | unique                    |
+| baseAmountPaise, discountPaise, amountPaise | integers, server-computed |
+| couponCode?, couponRedemptionId?            |                           |
+| status                                      | `created                  | paid | failed | expired` |
+| razorpayPaymentId?                          |                           |
+| mode                                        | always `test` (validated) |
+| paidAt?, failureReason?                     |                           |
+
+Indexes: `{razorpayOrderId: 1}` unique; `{orgId: 1, createdAt: -1}`; `{status: 1, createdAt: 1}` (expiry sweep).
+
+### `coupons`
+
+`code` (stored uppercase, e.g. `NEW10`), `percentOff` (int, 10), `eligiblePlans` (`['pro','team']`), `maxRedemptionsPerUser` (1), `isActive`, `validFrom?`, `validUntil?`.
+Indexes: `{code: 1}` unique.
+Code matching is case-insensitive (`New10` input → `NEW10`).
+
+### `coupon_redemptions`
+
+| Field                                           | Notes                                                |
+| ----------------------------------------------- | ---------------------------------------------------- |
+| userId, couponId, couponCode                    |                                                      |
+| orgId, paymentOrderId                           |                                                      |
+| status                                          | `reserved                                            | redeemed | released` |
+| active                                          | `true` while reserved/redeemed; **unset** on release |
+| discountPaise                                   |                                                      |
+| reservedAt, redeemedAt?, releasedAt?, expiresAt | reservation expiry = order expiry                    |
+
+Indexes: **`{userId: 1, couponId: 1}` unique, partial `{active: true}`** — this is the concurrency guard: two concurrent order creations cannot both insert an active redemption; the loser gets E11000 → `COUPON_ALREADY_USED`. Released records remain for audit.
+
+### `usage_counters`
+
+`orgId`, `period` (`YYYY-MM`), `executions`, `tokens`, updated with atomic `$inc`.
+Indexes: `{orgId: 1, period: 1}` unique.
+
+## 9. Audit (owner: API; workers/MCP server may append)
+
+### `audit_logs`
+
+`orgId?`, `actorUserId?`, `actorType` (`user|system|agent`), `action` (e.g. `member.role_changed`, `integration.connected`, `coupon.redeemed`), `target` `{type, id}`, `metadata`, `ip?`, `userAgent?`.
+Indexes: `{orgId: 1, createdAt: -1}`; `{actorUserId: 1, createdAt: -1}`. Append-only (no update/delete routes).
+
+---
+
+## Relationship overview
+
+```mermaid
+erDiagram
+  users ||--o{ auth_identities : has
+  users ||--o{ sessions : has
+  users ||--o{ memberships : has
+  organizations ||--o{ memberships : has
+  organizations ||--o{ workspaces : has
+  organizations ||--|| subscriptions : has
+  workspaces ||--o{ workflows : contains
+  workspaces ||--o{ agents : contains
+  workflows ||--o{ workflow_versions : publishes
+  workflow_versions ||--o{ executions : pins
+  executions ||--o{ node_runs : has
+  executions ||--o{ approvals : may_need
+  executions ||--o{ execution_logs : has
+  organizations ||--o{ integrations : connects
+  integrations ||--|| integration_credentials : secures
+  organizations ||--o{ payment_orders : pays
+  payment_orders ||--o| coupon_redemptions : applies
+  coupons ||--o{ coupon_redemptions : redeemed_as
+```

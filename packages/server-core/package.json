@@ -1,0 +1,31 @@
+{
+  "name": "@flowforge/server-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Node-only infrastructure: env validation, logging, errors, MongoDB/Redis connections, readiness checks, graceful shutdown",
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "clean": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@flowforge/shared": "0.1.0",
+    "ioredis": "^6.1.1",
+    "mongoose": "^9.13.4",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "pino-pretty": "^13.2.0"
+  }
+}
