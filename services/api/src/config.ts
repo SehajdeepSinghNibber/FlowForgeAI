@@ -1,3 +1,4 @@
+import type { CredentialKeyRing } from '@flowforge/server-core';
 import type { OAuthProvider } from '@flowforge/shared';
 
 export interface RateLimitRule {
@@ -11,6 +12,8 @@ export interface AppConfig {
   apiPublicUrl: string;
   jwtAccessSecret: string;
   cookieSecret: string;
+  /** Encrypts stored secrets that must be recoverable, such as webhook signing secrets. */
+  credentials: CredentialKeyRing;
   /** `Secure` flag on cookies; always true in production. */
   secureCookies: boolean;
   trustProxy: number;

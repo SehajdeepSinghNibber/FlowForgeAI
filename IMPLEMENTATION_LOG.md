@@ -186,3 +186,50 @@ All Phase 3 runs used local Docker databases (`flowforge_test_*`, plus `flowforg
 - OAuth against live Google/GitHub credentials and a full browser sign-in against a running API were not exercised in this phase.
 
 **Recommended commit:** `feat(web): add routed SaaS frontend and auth flows`
+
+## 2026-12-10 — Phase 05: Workflow domain and execution graph model
+
+**Assigned to:** Claude Code
+**Scope:** Workflow management backend. No execution engine (by instruction) and no frontend changes.
+
+### Work completed
+
+- **Definition format v1** (`packages/shared/src/workflows`): nine node types with config and output contracts, edges with named handles, versioned execution settings (timeout, concurrency, default retry), templates, limits, deterministic execution order, migrations between schema versions. Pinned by a committed JSON Schema.
+- **Validation:** lenient for drafts, strict for anything publishable, with issues located by node, edge and field. The API adds cron and tenant-scoped reference checks, and repeats everything on activation.
+- **API** (`modules/workflows`): CRUD, ownership transfer, drafts with optimistic concurrency, validate, publish, versions, activate/deactivate, schedule metadata with next run time, webhook endpoint and secret rotation. Nine new audit actions.
+- **Snapshots:** immutable `workflow_versions`, enforced by model middleware.
+- **Secrets:** AES-256-GCM credential cipher with key ring, used for webhook signing secrets.
+- **Changed behaviour:** deleting a workspace that contains workflows now answers 409.
+
+### Decisions
+
+1. `expectedRevision` (integer) replaces the planned `expectedUpdatedAt`: timestamps collide within a millisecond and also change on activation. Publishing requires it too, so nobody publishes a colleague's unseen edit.
+2. Publishing and activating are separate; publishing identical content returns the existing version.
+3. Agent and integration references fail closed until Phases 8 and 10 exist. Drafts may contain them; publishing refuses.
+4. Ownership does not restrict editing: the RBAC matrix stays authoritative (delete remains admin-only).
+5. Added to the planned contract: `PATCH /:id`, `POST /:id/webhook` (the secret must be shown once at a defined moment), `settings` in the definition, `ownerId` and `isActive` filters.
+6. The active-workflow plan limit is enforced now (limits from `PROJECT_BIBLE.md` §4), because retrofitting it would deactivate existing workflows.
+7. The host of an HTTP node must be literal, and credential headers are refused.
+8. New dependency: `cron-parser` (API only), the version BullMQ uses.
+
+### Issues found and fixed during the phase
+
+- The first key-generation command in `.env.example` relied on backticks and `$` and broke in bash and PowerShell. Replaced by a portable one; found by running the documented steps.
+- Three documents were not Prettier-formatted since Phase 4 (`format:check` failed); formatted now.
+
+### Tests
+
+85 unit and 76 integration tests pass; both concurrency guards were confirmed by mutation. Details in `TESTING.md` §5.
+
+### Required action
+
+The API now also needs `CREDENTIALS_ENCRYPTION_KEYS` and `CREDENTIALS_ACTIVE_KEY_ID` (see `.env.example`). `.env` was **not modified**; it still lacks the Phase 3 secrets as well, and its `MONGODB_URI` should be pointed at a FlowForge database before the API is started with it.
+
+### For the next phases
+
+- **06 (editor):** reuse `validateWorkflow` and `NODE_CONTRACTS` from `@flowforge/shared`; send `revision` back as `expectedRevision` and handle 409. The workflows page in the web app is still a placeholder.
+- **07 (engine):** see the hand-over note at the top of `EVENT_CONTRACTS.md`; run-time rules for templates, skipping and SSRF are in `ARCHITECTURE.md` §6.
+- **08 / 10:** implement `WorkflowReferences`; decide whether agent configuration is pinned per execution.
+- **11:** downgrading a plan must handle organizations above the new active-workflow limit.
+
+**Recommended commit:** `feat(workflows): add workflow domain, validation, versioning and activation API`

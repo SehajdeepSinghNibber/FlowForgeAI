@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 /**
  * Machine-readable error codes returned in every API error envelope.
- * Later phases append domain codes here (e.g. WORKFLOW_INVALID, COUPON_ALREADY_USED).
+ * Later phases append domain codes here (e.g. COUPON_ALREADY_USED).
  */
 export const ERROR_CODES = [
   'BAD_REQUEST',
@@ -14,6 +14,8 @@ export const ERROR_CODES = [
   'EMAIL_NOT_VERIFIED',
   'NOT_FOUND',
   'CONFLICT',
+  'WORKFLOW_INVALID',
+  'PLAN_LIMIT_REACHED',
   'PAYLOAD_TOO_LARGE',
   'RATE_LIMITED',
   'SERVICE_UNAVAILABLE',
@@ -26,6 +28,10 @@ export type ErrorCode = z.infer<typeof errorCodeSchema>;
 export const errorIssueSchema = z.object({
   path: z.string(),
   message: z.string(),
+  /** Set for WORKFLOW_INVALID: a WorkflowIssueCode and the node or edge at fault. */
+  code: z.string().optional(),
+  nodeId: z.string().optional(),
+  edgeId: z.string().optional(),
 });
 export type ErrorIssue = z.infer<typeof errorIssueSchema>;
 

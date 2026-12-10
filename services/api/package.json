@@ -17,6 +17,7 @@
     "argon2": "^0.45.2",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
+    "cron-parser": "^5.10.7",
     "express": "^5.3.0",
     "express-rate-limit": "^8.7.5",
     "helmet": "^9.0.0",

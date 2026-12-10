@@ -26,6 +26,7 @@ export const TEST_CONFIG: AppConfig = {
   apiPublicUrl: WEB_ORIGIN,
   jwtAccessSecret: 'test-access-secret-which-is-long-enough',
   cookieSecret: 'test-cookie-secret-which-is-long-enough',
+  credentials: { keys: { test: Buffer.alloc(32, 7).toString('base64') }, activeKeyId: 'test' },
   secureCookies: false,
   trustProxy: 0,
   rateLimits: {
@@ -46,6 +47,7 @@ export function buildApp(
     redis?: Redis | null;
     config?: Partial<AppConfig>;
     oauth?: AppDependencies['oauth'];
+    workflowReferences?: AppDependencies['workflowReferences'];
   } = {},
 ) {
   const mails: MailMessage[] = [];
@@ -57,6 +59,7 @@ export function buildApp(
     readinessChecks: {},
     rateLimitPrefix: `test:${randomUUID()}:`,
     ...(options.oauth && { oauth: options.oauth }),
+    ...(options.workflowReferences && { workflowReferences: options.workflowReferences }),
   });
   return { app, mails };
 }

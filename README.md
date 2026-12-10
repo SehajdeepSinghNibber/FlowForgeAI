@@ -4,12 +4,12 @@ Multi-tenant SaaS platform for building, running and monitoring AI-powered workf
 Visual workflows, configurable AI agents, MCP tool integrations and a distributed, recoverable
 execution engine.
 
-> **Status: Phase 04 frontend foundation implemented.** The web app now includes public landing and
-> account flows, protected organization and profile pages, and a responsive SaaS shell. Authentication,
-> OAuth, organizations, workspaces, roles, invitations, tenant isolation, rate limiting and audit logs
-> are connected to the Phase 03 API. Workflow, agent, execution, integration and billing APIs remain
-> planned; their screens explain that status and do not display fabricated data. See `PROJECT_BIBLE.md`
-> for scope and `IMPLEMENTATION_LOG.md` for progress.
+> **Status: Phase 05 workflow backend implemented.** The API manages workflows: drafts, validation,
+> immutable published versions, activation, schedule metadata and webhook configuration. Nothing
+> executes yet: the engine arrives in Phase 07, the visual editor in Phase 06. The web app covers
+> accounts, organizations and the dashboard shell; its workflow, agent, execution, integration and
+> billing screens are still placeholders. See `PROJECT_BIBLE.md` for scope and
+> `IMPLEMENTATION_LOG.md` for progress.
 
 ## Repository layout
 
@@ -38,7 +38,7 @@ npm install
 
 # 2. Configure environment
 cp .env.example .env        # then edit values; never commit .env
-#    Required: JWT_ACCESS_SECRET and COOKIE_SECRET (generate each with the command in .env.example).
+#    Required: JWT_ACCESS_SECRET, COOKIE_SECRET and CREDENTIALS_ENCRYPTION_KEYS (commands in .env.example).
 #    Optional: Google/GitHub OAuth credentials (setup steps in SECURITY.md section 3).
 
 # 3. Start MongoDB (single-node replica set), Redis and Mailpit; waits until all are healthy

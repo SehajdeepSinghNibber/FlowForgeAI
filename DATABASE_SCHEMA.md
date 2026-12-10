@@ -1,6 +1,6 @@
 # FlowForge AI — Database Schema
 
-> Status: **Phase 03:** identity and tenancy collections (§1, §2) and `audit_logs` (§9) exist as Mongoose models. All other collections are planned. The phase that implements a collection must update this file to match the real Mongoose model.
+> Status: identity and tenancy (§1, §2) and `audit_logs` (§9) from Phase 03 and workflows (§3) from Phase 05 exist as Mongoose models. All other collections are planned. The phase that implements a collection must update this file to match the real Mongoose model.
 > Database: MongoDB (replica set `rs0`), accessed via Mongoose. Models live in `packages/server-core`.
 
 ## Conventions
@@ -75,7 +75,7 @@ Indexes: `{tokenHash: 1}` unique; `{userId: 1, purpose: 1}`; TTL `{expiresAt: 1}
 
 ### `organizations`
 
-`name`, `slug` (unique; `slugify(name)-<6 hex>`), `createdBy` (userId), `planId` (`free`, set by billing in Phase 11), `membershipVersion` (number; incremented inside every transaction that changes roles, removes members or deletes workspaces, so concurrent invariant checks write-conflict).
+`name`, `slug` (unique; `slugify(name)-<6 hex>`), `createdBy` (userId), `planId` (`free`, set by billing in Phase 11), `membershipVersion` (number; incremented inside every transaction that changes roles, removes members or deletes workspaces, so concurrent invariant checks write-conflict), `activationVersion` (Phase 5; same technique for the active-workflow limit).
 Indexes: `{slug: 1}` unique.
 
 ### `workspaces`
@@ -96,34 +96,42 @@ Indexes: `{tokenHash: 1}` unique; `{orgId: 1, email: 1}`; TTL `{expiresAt: 1}`. 
 
 ### `audit_logs` ✅ Phase 3 (see §9)
 
-## 3. Workflows (owner: API `workflows` module)
+## 3. Workflows (owner: API `workflows` module) ✅ Phase 5
 
 ### `workflows`
 
-| Field                | Type                          | Notes                                              |
-| -------------------- | ----------------------------- | -------------------------------------------------- |
-| orgId, workspaceId   | ObjectId                      |                                                    |
-| name, description    | string                        |                                                    |
-| draft                | WorkflowDefinition            | see ARCHITECTURE §6                                |
-| activeVersionId      | ObjectId? → workflow_versions |                                                    |
-| isActive             | boolean                       |                                                    |
-| latestVersion        | number                        |                                                    |
-| createdBy, updatedBy | ObjectId                      |                                                    |
-| deletedAt            | Date?                         | soft delete (executions keep referencing versions) |
+| Field                | Type                                 | Notes                                                                         |
+| -------------------- | ------------------------------------ | ----------------------------------------------------------------------------- |
+| orgId, workspaceId   | ObjectId                             |                                                                               |
+| name, description    | string                               |                                                                               |
+| draft                | Mixed (`WorkflowDraft`)              | see ARCHITECTURE §6; never executed                                           |
+| revision             | number                               | +1 on every draft save; optimistic concurrency                                |
+| publishedRevision    | number \| null                       | draft revision of the latest version; `≠ revision` means unpublished changes  |
+| latestVersion        | number                               | 0 until the first publish                                                     |
+| isActive             | boolean                              | set and cleared together with the next three                                  |
+| activeVersionId      | ObjectId \| null → workflow_versions |                                                                               |
+| activeVersion        | number \| null                       |                                                                               |
+| activeTrigger        | `{type, cron, timezone}` \| null     | schedule metadata copied from the active version; `nextRunAt` is never stored |
+| ownerId              | ObjectId → users                     | transferable; independent of `createdBy`                                      |
+| createdBy, updatedBy | ObjectId                             |                                                                               |
+| deletedAt            | Date \| null                         | soft delete; versions stay                                                    |
 
-Indexes: `{orgId: 1, workspaceId: 1, updatedAt: -1}`; `{orgId: 1, isActive: 1}`.
+Indexes: `{orgId: 1, _id: -1}`; `{orgId: 1, workspaceId: 1, _id: -1}` (cursor pagination by `_id`); `{orgId: 1, isActive: 1}`.
 
 ### `workflow_versions` (immutable)
 
-`orgId`, `workflowId`, `version` (int), `definition`, `publishedBy`, `checksum` (sha256 of canonical definition).
-Indexes: `{workflowId: 1, version: 1}` unique; `{orgId: 1, workflowId: 1}`.
+`orgId`, `workflowId`, `version` (int), `schemaVersion`, `definition` (normalized `WorkflowDefinition`), `checksum` (SHA-256 of the canonical definition), `publishedBy`, `createdAt` (no `updatedAt`).
+Indexes: `{workflowId: 1, version: 1}` unique; `{orgId: 1, workflowId: 1, version: -1}`.
+Model middleware throws on every update, replace and delete.
 
 ### `webhook_triggers`
 
-`orgId`, `workflowId`, `publicId` (random, used in URL), `secret` (encrypted, for HMAC), `isEnabled`.
-Indexes: `{publicId: 1}` unique; `{orgId: 1, workflowId: 1}`.
+`orgId`, `workflowId`, `publicId` (random, used in the URL), `secret` (`{ciphertext, iv, tag, keyId}`, AES-256-GCM bound to the workflow, `select: false`), `secretHint` (last 4 characters), `secretRotatedAt`, `isEnabled` (true while a webhook-triggered version is active).
+Indexes: `{publicId: 1}` unique; `{workflowId: 1}` unique. Deleted together with the workflow.
 
-Schedules are stored on the trigger node config inside the version; the live BullMQ job scheduler id is `schedule:{workflowId}` (see EVENT_CONTRACTS).
+Invariants, each protected by a write conflict inside a transaction: active workflows ≤ plan limit (`organizations.activationVersion`), no workflow in a deleted workspace (creation writes the workspace), one version per published content (publishing writes the workflow).
+
+The live BullMQ job scheduler id will be `schedule:{workflowId}` (see EVENT_CONTRACTS).
 
 ## 4. Agents (owner: API `agents` module)
 

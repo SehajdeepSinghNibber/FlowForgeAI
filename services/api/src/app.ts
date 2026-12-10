@@ -3,7 +3,12 @@ import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import helmet from 'helmet';
 import { API_BASE_PATH } from '@flowforge/shared';
-import type { Logger, ReadinessCheck, Redis } from '@flowforge/server-core';
+import {
+  createCredentialCipher,
+  type Logger,
+  type ReadinessCheck,
+  type Redis,
+} from '@flowforge/server-core';
 import type { AppConfig } from './config.js';
 import type { Mailer } from './lib/mailer.js';
 import { errorHandler, notFoundHandler } from './middleware/error-handler.js';
@@ -13,6 +18,8 @@ import { createOAuth, type OAuthSetup } from './modules/auth/oauth.js';
 import { createAuthRouter, createMeRouter } from './modules/auth/routes.js';
 import { createTokenService } from './modules/auth/tokens.js';
 import { createOrgRouter } from './modules/orgs/routes.js';
+import { createWorkflowRouter } from './modules/workflows/routes.js';
+import { noReferences, type WorkflowReferences } from './modules/workflows/validation.js';
 import { healthRouter } from './routes/health.js';
 
 export interface AppDependencies {
@@ -24,6 +31,8 @@ export interface AppDependencies {
   redis: Redis | null;
   /** Override for tests that stub provider HTTP calls; built from config otherwise. */
   oauth?: OAuthSetup;
+  /** Resolves agents and integrations used by workflows; by default none are available. */
+  workflowReferences?: WorkflowReferences;
   /** Rate-limit key prefix; tests use a unique one per app instance. */
   rateLimitPrefix?: string;
 }
@@ -56,6 +65,15 @@ export function createApp(deps: AppDependencies): Express {
     createAuthRouter({ config, tokens, oauth, mailer: deps.mailer, logger, limiter }),
   );
   app.use(`${API_BASE_PATH}/me`, createMeRouter({ tokens }));
+  app.use(
+    API_BASE_PATH,
+    createWorkflowRouter({
+      tokens,
+      references: deps.workflowReferences ?? noReferences,
+      cipher: createCredentialCipher(config.credentials),
+      apiPublicUrl: config.apiPublicUrl,
+    }),
+  );
   app.use(
     API_BASE_PATH,
     createOrgRouter({ tokens, mailer: deps.mailer, logger, webOrigin: config.webOrigin }),

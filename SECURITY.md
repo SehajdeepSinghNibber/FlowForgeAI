@@ -1,6 +1,6 @@
 # FlowForge AI — Security
 
-> Status: **Phase 03:** authentication, OAuth, sessions, RBAC, tenant isolation, rate limiting and audit logging implemented and tested (§2–§5, §7, §11). Phase 2 foundations: helmet, single-origin CORS, 1 MB body limit, error masking, log redaction, env validation, localhost-only infra ports. The rest is planned. Controls below are requirements; each implementing phase marks them ✅ with a pointer to the code and test that proves them.
+> Status: **Phase 03:** authentication, OAuth, sessions, RBAC, tenant isolation, rate limiting and audit logging implemented and tested (§2–§5, §7, §11). **Phase 05:** workflow authorization, definition validation and encrypted webhook secrets (§4–§8, §11). Phase 2 foundations: helmet, single-origin CORS, 1 MB body limit, error masking, log redaction, env validation, localhost-only infra ports. The rest is planned. Controls below are requirements; each implementing phase marks them ✅ with a pointer to the code and test that proves them.
 
 ## 1. Threat model summary
 
@@ -93,17 +93,19 @@ Additional rules: any member may leave an org (`DELETE /members/:self`). An org 
 | Billing (orders, payments, coupons)                        |        |           | ✅    |
 | Audit logs, queue stats, dead-letter                       |        |           | ✅    |
 
+Workflow rows are enforced since Phase 5. Additionally: viewers may call `validate` (read-only); **ownership** is accountability, not an access level, so any developer may edit, but only the owner or an admin may transfer it; rotating a webhook secret is admin-only, creating the endpoint is not. Proven by `workflows.integration.test.ts` › authorization.
+
 The frontend hides controls by role for UX only; it is never the enforcement point.
 
 ## 5. Tenant isolation
 
 - ✅ Org-scoped URL (`/orgs/:orgId/...`); `requireOrgMember` attaches `req.tenant = {orgId, role}`. Malformed id, unknown org and non-member all return the same 404.
 - Services take `orgId` as an explicit argument and include it in **every** query filter (`findOne({_id, orgId})`), including updates and deletes. Non-member or wrong-org → 404.
-- Referenced IDs inside bodies (agentId in a workflow node, integrationId in an HTTP node, workspaceId) are validated to belong to the same org.
+- Referenced IDs inside bodies (agentId in a workflow node, integrationId in an HTTP node, workspaceId) are validated to belong to the same org. ✅ Phase 5: `workspaceId`, `ownerId`, and agent/integration ids through `WorkflowReferences`, which **fails closed**: until Phases 8 and 10 supply a resolver, no such reference can be published. Checked on publish and again on activation; drafts may hold an unknown id because they never run. The error does not reveal whether the id exists in another org.
 - Workers read `orgId` from the job, then always load records with `{_id, orgId}`.
 - MCP service tokens carry `orgId`; the MCP server only loads credentials for that org.
 - Socket.IO room joins verify membership.
-- Mandatory automated tests: for every resource type, user of org A gets 404 for org B's resource on read, update, delete, execute. ✅ Phase 3 covers orgs, workspaces, members, invitations and audit logs, including org B's ids used through org A's URL (`tenancy.integration.test.ts` › cross-tenant isolation).
+- Mandatory automated tests: for every resource type, user of org A gets 404 for org B's resource on read, update, delete, execute. ✅ Phase 3 covers orgs, workspaces, members, invitations and audit logs, including org B's ids used through org A's URL (`tenancy.integration.test.ts` › cross-tenant isolation). ✅ Phase 5 covers all 13 per-workflow routes (`workflows.integration.test.ts` › authorization).
 
 ## 6. Secrets & credential encryption
 
@@ -111,6 +113,7 @@ The frontend hides controls by role for UX only; it is never the enforcement poi
 - **⚠️ Current state (Phase 2):** `.gitignore` excludes `.env*` (except `.env.example`), keys, certificates and K8s secret manifests. The folder is still not a git repository. The root `.env` holds real keys, including ones that look like they belong to another project (Cloudinary, Upstash, Mailtrap, JWT secret), and its `MONGODB_URI` points to an Atlas cluster whose default database is `Pingora`. FlowForge must use its own database: Phase 3 was developed and tested **only** against the local Docker database, and the API still refuses to start with the current `.env` because the Phase 3 secrets are missing. Rotate any key that was ever shared.
 - Phase 3 secrets: `JWT_ACCESS_SECRET`, `COOKIE_SECRET` (≥ 32 chars each, random, different per environment) and OAuth client secrets. Rotating `JWT_ACCESS_SECRET` invalidates outstanding access tokens (clients refresh). Rotating `COOKIE_SECRET` invalidates in-flight OAuth state cookies only.
 - Integration credentials: AES-256-GCM, random 96-bit IV per value, auth tag stored, `keyId` stored to support key rotation (`CREDENTIALS_ENCRYPTION_KEYS` = JSON map of `keyId → base64 32-byte key`, `CREDENTIALS_ACTIVE_KEY_ID`). Re-encryption job on rotation.
+- ✅ The cipher and key ring exist since Phase 5 (`server-core/credentials.ts`) and encrypt webhook signing secrets. Ciphertexts are bound to their record (GCM additional data), so one copied to another record does not decrypt. Both variables are now **required by the API**. To rotate: add a key, point `CREDENTIALS_ACTIVE_KEY_ID` at it, and keep the old key until its data is re-encrypted (no job exists yet). Losing a key loses the secrets encrypted with it. Proven by `credentials.test.ts`.
 - Decryption allowed only in: MCP server (GitHub/Slack/Google tools), execution worker (custom-API auth for HTTP node, Slack notifications). Never in API responses.
 - pino `redact` paths: `authorization`, `cookie`, `password`, `*.token`, `*.accessToken`, `*.refreshToken`, `*.secret`, `razorpay_signature`.
 - Kubernetes: secrets via `Secret` objects (or external secret manager in cloud), never baked into images.
@@ -132,7 +135,8 @@ The frontend hides controls by role for UX only; it is never the enforcement poi
   Later phases add webhooks (per `publicId`) and execution creation (per org). `TRUST_PROXY` must equal the number of proxies in front of the API, or client IPs are wrong (too high allows `X-Forwarded-For` spoofing).
 
 - Mongo injection: schemas reject objects where strings are expected; never pass user objects straight into query filters.
-- Workflow definitions: size/node/edge limits; template expressions use a restricted path resolver (no `eval`/`Function`).
+- ✅ Workflow definitions (Phase 5): strict schemas; limits on size, nodes, edges and nesting, checked iteratively before any recursive parser; `__proto__`/`constructor`/`prototype`, `$…` and NUL keys refused; templates are parsed as plain paths (no `eval`/`Function`). Full rules: `ARCHITECTURE.md` §6.
+- ✅ HTTP nodes: the host must be literal, so a trigger payload cannot redirect a request; URLs with credentials, `localhost`, `.local`, `.internal`, IPv6 literals, non-public IPv4 addresses and alternative IPv4 spellings are refused at publish. This is **not** the SSRF guard (§8): DNS is not resolved here. Credential headers (`Authorization`, `Cookie`, `X-Api-Key`, …) are refused because definitions are readable by viewers; authentication comes from an integration. A secret under another header name cannot be detected, and an unfinished draft may still contain one.
 
 ## 8. Execution & AI safety
 
@@ -169,7 +173,9 @@ The frontend hides controls by role for UX only; it is never the enforcement poi
 
 ✅ Phase 3 records (append-only `audit_logs`; no update/delete code paths; actor, IP, user agent, org, target and metadata): `user.registered` (password/google/github), `auth.register_existing_email`, `user.email_verified`, `auth.login_succeeded`, `auth.login_failed` (with the attempted email), `auth.logout`, `auth.logout_all`, `auth.refresh_token_reuse`, `auth.password_reset_requested`, `auth.password_reset`, `auth.password_changed`, `auth.password_set`, `auth.oauth_link_required`, `identity.linked`, `identity.unlinked`, `org.created`, `org.updated`, `workspace.created/updated/deleted`, `member.role_changed`, `member.removed`, `member.left`, `invitation.created/revoked/accepted`. Org admins read their org's entries via `GET /orgs/:orgId/audit-logs`.
 
-Planned by later phases: workflow publish/activate/deactivate/delete, approval decisions, integration connect/disconnect/rotate, MCP server register/remove, tool invocations (separate `tool_invocations`), payment verified/failed, coupon reserved/redeemed/released.
+✅ Phase 5 adds `workflow.created`, `workflow.updated`, `workflow.owner_changed`, `workflow.published`, `workflow.activated`, `workflow.deactivated`, `workflow.deleted`, `webhook.created`, `webhook.secret_rotated`. Draft saves are not audited (the editor autosaves).
+
+Planned by later phases: approval decisions, integration connect/disconnect/rotate, MCP server register/remove, tool invocations (separate `tool_invocations`), payment verified/failed, coupon reserved/redeemed/released.
 
 ## 12. Known gaps / to verify in later phases
 

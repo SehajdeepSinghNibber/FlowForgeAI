@@ -1,6 +1,8 @@
 # FlowForge AI — Event Contracts
 
 > Status: **Planned.** No queues exist yet (Phase 2 connects to Redis only; BullMQ arrives in Phase 7). Payloads are Zod schemas in `packages/shared/events`; producers validate before writing outbox rows, consumers validate before processing.
+>
+> **Hand-over from Phase 5:** workflows can already be activated, but no outbox event is written because `outbox_events` has no consumer. Phase 7 must (1) insert `workflow.activated` / `workflow.deactivated` inside the existing transactions in `modules/workflows/service.ts` (activate, deactivate, delete) and (2) at startup, register schedulers for workflows that are already active with `activeTrigger.type = 'trigger.schedule'`. Snapshots are read with `loadWorkflowSnapshot()` from `@flowforge/shared`.
 
 ## Delivery model
 

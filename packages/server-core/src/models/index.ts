@@ -6,4 +6,7 @@ export * from './membership.js';
 export * from './organization.js';
 export * from './session.js';
 export * from './user.js';
+export * from './webhook-trigger.js';
+export * from './workflow-version.js';
+export * from './workflow.js';
 export * from './workspace.js';

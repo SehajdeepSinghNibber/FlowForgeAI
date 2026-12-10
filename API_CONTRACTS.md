@@ -1,6 +1,6 @@
 # FlowForge AI — API Contracts
 
-> Status: **Phase 03:** §1 Health, §2 Auth and §3 Organizations are implemented. Everything else is planned. Implementing phases must update each entry to match reality (mark ✅ implemented). Request/response schemas are Zod schemas exported from `packages/shared` and are the single source of truth; this document summarizes them.
+> Status: §1 Health, §2 Auth, §3 Organizations (Phase 03) and §4 Workflows (Phase 05) are implemented. Everything else is planned. Implementing phases must update each entry to match reality (mark ✅ implemented). Request/response schemas are Zod schemas exported from `packages/shared` and are the single source of truth; this document summarizes them.
 
 ## Conventions
 
@@ -36,6 +36,7 @@ Schemas: `healthResponseSchema`, `readinessResponseSchema` in `packages/shared/s
 ### Implemented cross-cutting behaviour (Phase 2)
 
 - Every response carries `x-request-id`; unknown routes return `404 NOT_FOUND`; malformed JSON `400 BAD_REQUEST`; bodies > 1 MB `413 PAYLOAD_TOO_LARGE`; unexpected errors `500 INTERNAL_ERROR` with no internals.
+- Phase 5 added `WORKFLOW_INVALID` (400) and `PLAN_LIMIT_REACHED` (402).
 - Implemented error codes (`shared/errors.ts`): `BAD_REQUEST`, `VALIDATION_FAILED`, `INVALID_OR_EXPIRED_TOKEN` (400), `UNAUTHENTICATED`, `TOKEN_EXPIRED` (401, refresh and retry), `FORBIDDEN`, `EMAIL_NOT_VERIFIED` (403), `NOT_FOUND`, `CONFLICT`, `PAYLOAD_TOO_LARGE`, `RATE_LIMITED`, `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`. Domain codes in the table above are added by their phases.
 - CORS: only `WEB_ORIGIN`, credentials allowed. Helmet default headers.
 
@@ -79,7 +80,7 @@ Schemas: `packages/shared/src/orgs.ts`. Every `/orgs/:orgId/*` route runs requir
 | GET    | `/orgs/:orgId/workspaces`                | V                               | `{items: WorkspaceDto[]}`                                                                                                                     |
 | POST   | `/orgs/:orgId/workspaces`                | A                               | `{name}` → `201 WorkspaceDto`; `409` same slug                                                                                                |
 | PATCH  | `/orgs/:orgId/workspaces/:workspaceId`   | A                               | `{name}` → `WorkspaceDto` (slug is stable)                                                                                                    |
-| DELETE | `/orgs/:orgId/workspaces/:workspaceId`   | A                               | `204`; `409` if it is the last workspace                                                                                                      |
+| DELETE | `/orgs/:orgId/workspaces/:workspaceId`   | A                               | `204`; `409` if it is the last workspace or contains workflows                                                                                |
 | GET    | `/orgs/:orgId/members`                   | V                               | `{items: MemberDto[] {userId,email,name,role,joinedAt}}`                                                                                      |
 | PATCH  | `/orgs/:orgId/members/:userId`           | A                               | `{role}` → `204`; `409` would leave no admin                                                                                                  |
 | DELETE | `/orgs/:orgId/members/:userId`           | A, or any member for themselves | `204`; `409` would leave no admin                                                                                                             |
@@ -89,23 +90,35 @@ Schemas: `packages/shared/src/orgs.ts`. Every `/orgs/:orgId/*` route runs requir
 | POST   | `/invitations/accept`                    | Bearer, **verified email**      | `{token}` → `{orgId, role}`; `403` if signed in with a different email; `400 INVALID_OR_EXPIRED_TOKEN`; `409` already a member                |
 | GET    | `/orgs/:orgId/audit-logs`                | A                               | `?limit (1–100, default 20)&cursor` → `{items: AuditLogDto[], nextCursor}` newest first                                                       |
 
-## 4. Workflows (Phase 5)
+## 4. Workflows (✅ Phase 5)
 
-| Method | Path                                                 | Role | Notes                                                                 |
-| ------ | ---------------------------------------------------- | ---- | --------------------------------------------------------------------- |
-| GET    | `/orgs/:orgId/workflows?workspaceId&search&isActive` | V    | paginated summaries                                                   |
-| POST   | `/orgs/:orgId/workflows`                             | D    | `{workspaceId, name, description?, draft?}`                           |
-| GET    | `/orgs/:orgId/workflows/:id`                         | V    | includes draft + version info                                         |
-| PUT    | `/orgs/:orgId/workflows/:id/draft`                   | D    | `{draft: WorkflowDefinition, expectedUpdatedAt}` → 409 on stale write |
-| POST   | `/orgs/:orgId/workflows/:id/validate`                | V    | → `{valid, errors[{nodeId?, edgeId?, code, message}]}`                |
-| POST   | `/orgs/:orgId/workflows/:id/publish`                 | D    | validates, creates immutable version → `{version}`                    |
-| GET    | `/orgs/:orgId/workflows/:id/versions`                | V    |                                                                       |
-| GET    | `/orgs/:orgId/workflows/:id/versions/:version`       | V    |                                                                       |
-| POST   | `/orgs/:orgId/workflows/:id/activate`                | D    | `{version?}`; registers schedule / enables webhook; plan limit check  |
-| POST   | `/orgs/:orgId/workflows/:id/deactivate`              | D    |                                                                       |
-| DELETE | `/orgs/:orgId/workflows/:id`                         | A    | soft delete, deactivates first                                        |
-| GET    | `/orgs/:orgId/workflows/:id/webhook`                 | D    | `{url, secretHint}`                                                   |
-| POST   | `/orgs/:orgId/workflows/:id/webhook/rotate-secret`   | A    | returns new secret **once**                                           |
+Schemas and DTOs: `packages/shared/src/workflows/api.ts`; definition format: `ARCHITECTURE.md` §6. Same pipeline as §3: 401 → 404 (non-member, other org's workflow, malformed id) → 403. All paths are under `/orgs/:orgId/workflows`.
+
+| Method | Path                         | Role | Notes                                                                                                                                                                                                                                                  |
+| ------ | ---------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| GET    | `/`                          | V    | `?workspaceId&ownerId&isActive&search&limit&cursor` → `{items: WorkflowSummaryDto[], nextCursor}`, newest first; `search` is a literal, case-insensitive match on the name                                                                             |
+| POST   | `/`                          | D    | `{workspaceId, name (1–120), description?, draft?}` → `201 WorkflowDto`; caller becomes owner; `404` if the workspace is not in this org                                                                                                               |
+| GET    | `/:id`                       | V    | `WorkflowDto` (summary + `draft`, `revision`, `createdBy`, `updatedBy`)                                                                                                                                                                                |
+| PATCH  | `/:id`                       | D    | `{name?, description?, ownerId?}` → `WorkflowDto`. Changing `ownerId`: current owner or admin only (`403`); new owner must be a developer or admin of the org (`400`)                                                                                  |
+| DELETE | `/:id`                       | A    | `204`; soft delete, stops triggers and removes the webhook; published versions are kept                                                                                                                                                                |
+| PUT    | `/:id/draft`                 | D    | `{draft, expectedRevision}` → `WorkflowDto` with `revision + 1`; `409` if someone saved in between; `400 WORKFLOW_INVALID` if malformed (unfinished node configs are fine)                                                                             |
+| POST   | `/:id/validate`              | V    | `{draft?}` (default: stored draft) → `200 {valid, errors: WorkflowIssue[], stages: string[][] \| null}`                                                                                                                                                |
+| POST   | `/:id/publish`               | D    | `{expectedRevision}` → `201 WorkflowVersionSummaryDto`; `200` with the latest version if its content is identical; `400 WORKFLOW_INVALID`; `409` stale revision. Does not activate                                                                     |
+| GET    | `/:id/versions`              | V    | paginated summaries, newest first                                                                                                                                                                                                                      |
+| GET    | `/:id/versions/:version`     | V    | `WorkflowVersionDto` (summary + `definition`, `stages`)                                                                                                                                                                                                |
+| POST   | `/:id/activate`              | D    | `{version?}` (default: latest) → `WorkflowDto`; also switches versions. `409` nothing published; `404` unknown version; `400 WORKFLOW_INVALID` (e.g. `AGENT_NOT_FOUND`, `WEBHOOK_NOT_CONFIGURED`); `402 PLAN_LIMIT_REACHED` (active workflows per org) |
+| POST   | `/:id/deactivate`            | D    | → `WorkflowDto`; idempotent                                                                                                                                                                                                                            |
+| GET    | `/:id/webhook`               | D    | `WebhookConfigDto {url, publicId, secretHint, isEnabled, secretRotatedAt}`; `404` until created                                                                                                                                                        |
+| POST   | `/:id/webhook`               | D    | → `201` config + `secret` (**shown once**); `409` if it exists. Required before activating a webhook-triggered version                                                                                                                                 |
+| POST   | `/:id/webhook/rotate-secret` | A    | → config + new `secret` (**shown once**); the old secret stops working at once                                                                                                                                                                         |
+
+`WorkflowSummaryDto`: `{id, orgId, workspaceId, name, description, ownerId, isActive, activeVersion, triggerType, schedule: {cron, timezone, nextRunAt} | null, latestVersion, hasUnpublishedChanges, createdAt, updatedAt}`. `triggerType` and `schedule` describe the active version and are null while inactive.
+
+`WORKFLOW_INVALID` details (max 200) are `{code, message, path, nodeId?, edgeId?}`; `path` is relative to the node or edge. Codes: `WORKFLOW_ISSUE_CODES` in `workflows/validate.ts`.
+
+Until later phases: activation records intent but **nothing fires yet** (Phase 7), the webhook URL answers 404 (Phase 7), and workflows that use `ai.agent` or an HTTP `integrationId` can be drafted but not published, because no agent (Phase 8) or integration (Phase 10) exists to authorize. Those phases pass a real `WorkflowReferences` to `createApp`.
+
+Also changed: `DELETE /orgs/:orgId/workspaces/:workspaceId` answers `409` while the workspace contains workflows.
 
 ## 5. Executions (Phase 7)
 

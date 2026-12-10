@@ -9,6 +9,7 @@ import {
 } from '@flowforge/server-core';
 import { slugify, uniqueSlug } from '../../lib/slug.js';
 import { recordAudit, type AuditContext } from '../audit/service.js';
+import { workspaceHasWorkflows } from '../workflows/service.js';
 
 // Every function takes `orgId` from the tenant middleware and includes it in every query filter,
 // so an id belonging to another organization is indistinguishable from a missing one (404).
@@ -151,6 +152,9 @@ export async function deleteWorkspace(
     if (!ws) throw new AppError('NOT_FOUND', 'Workspace not found');
     if ((await WorkspaceModel.countDocuments({ orgId: oid(orgId) }, { session })) <= 1) {
       throw new AppError('CONFLICT', 'An organization must keep at least one workspace');
+    }
+    if (await workspaceHasWorkflows(orgId, workspaceId, session)) {
+      throw new AppError('CONFLICT', 'Delete the workflows in this workspace first');
     }
     await ws.deleteOne({ session });
     await bumpOrgVersion(orgId, session);
