@@ -10,7 +10,8 @@ import {
   registerShutdown,
 } from '@flowforge/server-core';
 import { createApp } from './app.js';
-import { apiEnvSchema, type ApiEnv } from './env.js';
+import { apiEnvSchema, configFromEnv, type ApiEnv } from './env.js';
+import { createSmtpMailer } from './lib/mailer.js';
 
 let env: ApiEnv;
 try {
@@ -31,11 +32,24 @@ try {
   await connectMongo(env.MONGODB_URI, logger);
   const redis = await connectRedis(env.REDIS_URL, logger);
 
+  const config = configFromEnv(env);
+  const mailer = createSmtpMailer({
+    host: env.SMTP_HOST,
+    port: env.SMTP_PORT,
+    secure: env.SMTP_SECURE,
+    user: env.SMTP_USER,
+    pass: env.SMTP_PASS,
+    from: env.MAIL_FROM,
+  });
   const app = createApp({
     logger,
-    webOrigin: env.WEB_ORIGIN,
+    config,
+    mailer,
+    redis,
     readinessChecks: { mongo: pingMongo, redis: () => pingRedis(redis) },
   });
+  if (!config.rateLimits) logger.warn('rate limiting is disabled (RATE_LIMIT_ENABLED=false)');
+  logger.info({ oauthProviders: Object.keys(config.oauth) }, 'oauth providers configured');
 
   const server = app.listen(env.PORT, (err) => {
     if (err) {

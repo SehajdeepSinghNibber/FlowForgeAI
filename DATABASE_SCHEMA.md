@@ -1,6 +1,6 @@
 # FlowForge AI — Database Schema
 
-> Status: **Planned.** No collections exist yet (Phase 2 only connects and pings). The phase that implements a collection must update this file to match the real Mongoose model.
+> Status: **Phase 03:** identity and tenancy collections (§1, §2) and `audit_logs` (§9) exist as Mongoose models. All other collections are planned. The phase that implements a collection must update this file to match the real Mongoose model.
 > Database: MongoDB (replica set `rs0`), accessed via Mongoose. Models live in `packages/server-core`.
 
 ## Conventions
@@ -13,84 +13,88 @@
 
 ---
 
-## 1. Identity (owner: API `auth` module)
+## 1. Identity (owner: API `auth` module) ✅ Phase 3
+
+Models: `packages/server-core/src/models/*.ts`. All have `createdAt`/`updatedAt` unless noted.
 
 ### `users`
 
-| Field           | Type                   | Notes                                 |
-| --------------- | ---------------------- | ------------------------------------- |
-| email           | string                 | lowercase, trimmed                    |
-| emailVerifiedAt | Date?                  |                                       |
-| passwordHash    | string?                | Argon2id; absent for OAuth-only users |
-| name, avatarUrl | string?                |                                       |
-| status          | `active` \| `disabled` |                                       |
-| lastLoginAt     | Date?                  |                                       |
+| Field           | Type                   | Notes                                                |
+| --------------- | ---------------------- | ---------------------------------------------------- |
+| email           | string                 | lowercase, trimmed                                   |
+| emailVerifiedAt | Date \| null           |                                                      |
+| passwordHash    | string \| null         | Argon2id; null for OAuth-only users; `select: false` |
+| name            | string                 |                                                      |
+| avatarUrl       | string \| null         | https only                                           |
+| status          | `active` \| `disabled` | disabled users cannot log in or refresh              |
+| lastLoginAt     | Date \| null           |                                                      |
 
 Indexes: `{email: 1}` unique.
 
 ### `auth_identities`
 
-OAuth identities linked to a user.
+| Field          | Type                                         |
+| -------------- | -------------------------------------------- |
+| userId         | ObjectId → users                             |
+| provider       | `google` \| `github`                         |
+| providerUserId | string                                       |
+| email          | string \| null (as reported by the provider) |
+| emailVerified  | boolean                                      |
 
-| Field          | Type                              |
-| -------------- | --------------------------------- |
-| userId         | ObjectId → users                  |
-| provider       | `google` \| `github`              |
-| providerUserId | string                            |
-| email          | string? (as reported by provider) |
-| emailVerified  | boolean                           |
-
-Indexes: `{provider: 1, providerUserId: 1}` unique; `{userId: 1}`.
+Indexes: `{provider: 1, providerUserId: 1}` unique (an identity belongs to one account); `{userId: 1, provider: 1}` unique (one identity per provider per account).
 
 ### `sessions`
 
-Refresh-token families (one per device login).
+One login on one device = one refresh-token family.
 
-| Field               | Type     | Notes                            |
-| ------------------- | -------- | -------------------------------- |
-| userId              | ObjectId |                                  |
-| familyId            | string   | stays constant across rotations  |
-| currentTokenHash    | string   | SHA-256 of current refresh token |
-| previousTokenHashes | string[] | reuse of any → revoke family     |
-| userAgent, ip       | string?  |                                  |
-| expiresAt           | Date     | absolute lifetime (30 d)         |
-| revokedAt           | Date?    |                                  |
+| Field                    | Type                 | Notes                                                                                                   |
+| ------------------------ | -------------------- | ------------------------------------------------------------------------------------------------------- |
+| userId                   | ObjectId             |                                                                                                         |
+| currentTokenHash         | string               | SHA-256 of the current refresh token                                                                    |
+| previousTokenHashes      | string[]             | last 50; presenting one revokes the family                                                              |
+| rotatedAt                | Date \| null         | used for the 10 s concurrent-refresh grace                                                              |
+| userAgent, ip            | string \| null       |                                                                                                         |
+| expiresAt                | Date                 | absolute lifetime (30 d), not extended by rotation                                                      |
+| revokedAt, revokedReason | Date, string \| null | `logout`, `logout_all`, `password_reset`, `password_changed`, `refresh_token_reuse`, `account_inactive` |
 
-Indexes: `{currentTokenHash: 1}` unique; `{userId: 1}`; TTL `{expiresAt: 1}` (expireAfterSeconds 0).
+Indexes: `{currentTokenHash: 1}` unique; `{previousTokenHashes: 1}`; `{userId: 1}`; TTL `{expiresAt: 1}` (expireAfterSeconds 0).
 
 ### `email_tokens`
 
-| Field     | Type                               |
-| --------- | ---------------------------------- |
-| userId    | ObjectId                           |
-| purpose   | `verify_email` \| `reset_password` |
-| tokenHash | string                             |
-| expiresAt | Date                               |
-| usedAt    | Date?                              |
+| Field     | Type                                               |
+| --------- | -------------------------------------------------- |
+| userId    | ObjectId                                           |
+| purpose   | `verify_email` (24 h) \| `reset_password` (30 min) |
+| tokenHash | string (SHA-256)                                   |
+| expiresAt | Date                                               |
+| usedAt    | Date \| null                                       |
 
-Indexes: `{tokenHash: 1}` unique; TTL `{expiresAt: 1}`.
+Indexes: `{tokenHash: 1}` unique; `{userId: 1, purpose: 1}`; TTL `{expiresAt: 1}`. Issuing a new token deletes unused older ones of the same purpose. Consumption is one atomic `findOneAndUpdate` on `usedAt: null`.
 
-## 2. Tenancy (owner: API `orgs` module)
+## 2. Tenancy (owner: API `orgs` module) ✅ Phase 3
 
 ### `organizations`
 
-`name`, `slug` (unique), `createdBy` (userId), `planId` (denormalized from subscription for fast quota checks).
+`name`, `slug` (unique; `slugify(name)-<6 hex>`), `createdBy` (userId), `planId` (`free`, set by billing in Phase 11), `membershipVersion` (number; incremented inside every transaction that changes roles, removes members or deletes workspaces, so concurrent invariant checks write-conflict).
 Indexes: `{slug: 1}` unique.
 
 ### `workspaces`
 
-`orgId`, `name`, `slug`. Indexes: `{orgId: 1, slug: 1}` unique.
+`orgId`, `name`, `slug` (stable after creation). Indexes: `{orgId: 1, slug: 1}` unique.
+Invariant: ≥ 1 workspace per org (checked in a transaction).
 
 ### `memberships`
 
-`orgId`, `userId`, `role` (`admin` | `developer` | `viewer`), `invitedBy?`.
-Indexes: `{orgId: 1, userId: 1}` unique; `{userId: 1}`.
-Invariant: each org keeps ≥ 1 admin (enforced in service, inside a transaction).
+`orgId`, `userId`, `role` (`admin` | `developer` | `viewer`), `invitedBy` (userId | null).
+Indexes: `{orgId: 1, userId: 1}` unique; `{userId: 1}`; `{orgId: 1, role: 1}`.
+Invariant: ≥ 1 admin per org (checked in a transaction together with the `membershipVersion` bump).
 
 ### `invitations`
 
-`orgId`, `email`, `role`, `tokenHash`, `invitedBy`, `expiresAt`, `acceptedAt?`, `revokedAt?`.
-Indexes: `{tokenHash: 1}` unique; `{orgId: 1, email: 1}`; TTL `{expiresAt: 1}`.
+`orgId`, `email`, `role`, `tokenHash`, `invitedBy`, `expiresAt` (7 d), `acceptedAt`, `acceptedBy`, `revokedAt`.
+Indexes: `{tokenHash: 1}` unique; `{orgId: 1, email: 1}`; TTL `{expiresAt: 1}`. Creating an invitation revokes pending ones for the same org and email.
+
+### `audit_logs` ✅ Phase 3 (see §9)
 
 ## 3. Workflows (owner: API `workflows` module)
 
@@ -250,8 +254,8 @@ Indexes: `{orgId: 1, period: 1}` unique.
 
 ### `audit_logs`
 
-`orgId?`, `actorUserId?`, `actorType` (`user|system|agent`), `action` (e.g. `member.role_changed`, `integration.connected`, `coupon.redeemed`), `target` `{type, id}`, `metadata`, `ip?`, `userAgent?`.
-Indexes: `{orgId: 1, createdAt: -1}`; `{actorUserId: 1, createdAt: -1}`. Append-only (no update/delete routes).
+`orgId?`, `actorUserId?`, `actorType` (`user|system|agent`), `action` (e.g. `member.role_changed`, `integration.connected`, `coupon.redeemed`), `target` `{type, id}`, `metadata`, `ip?`, `userAgent?`, `createdAt` (no `updatedAt`).
+Indexes: `{orgId: 1, _id: -1}`; `{actorUserId: 1, _id: -1}` (cursor pagination by `_id`). Append-only (no update/delete code paths). Action list: `SECURITY.md` §11.
 
 ---
 

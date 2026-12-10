@@ -106,3 +106,55 @@ See `TESTING.md` §5: 24 unit tests passed, 3 integration tests passed against D
 - `git init` + first commit (needs user approval).
 - Google Cloud and GitHub OAuth app credentials (Phase 3 documents the exact steps).
 - Add Mailpit to `compose.dev.yml` for verification/reset emails.
+
+---
+
+## 2026-12-10 — Phase 03: Authentication, OAuth and multi-tenancy
+
+**Assigned to:** Claude Code
+
+### Work completed
+
+- **Email/password:** registration (Argon2id, no account enumeration), login (timing-equalized, generic errors), email verification, resend, forgot/reset password (single-use, revokes all sessions), change password, logout, logout-all.
+- **Sessions:** 15-minute HS256 access JWT + `ff_refresh` httpOnly cookie. The refresh token rotates on every use with an atomic swap, reuse of an old token revokes the family, and there is a 10 s grace for concurrent tabs. 30-day absolute lifetime.
+- **OAuth (Passport.js, no server sessions):** Google (PKCE S256 + state) and GitHub (state). Signed-cookie state store, verified-email requirement, cancel/error handling, no-open-redirect `returnTo`. Account linking only from an authenticated session via a short-lived link token. An email collision is refused (`account_link_required`), never auto-linked. Transactional OAuth sign-up. Unlinking the last sign-in method is refused.
+- **Multi-tenancy:** organizations (creator = admin + default workspace, in a transaction), workspaces CRUD, members (role change, removal, leave), invitations (7-day single-use link, verified matching email required), audit log listing with cursor pagination.
+- **Authorization:** `requireAuth` → `requireOrgMember` (404 for non-members) → `requireRole` (403). Every service query is filtered by `orgId`. Last-admin and last-workspace invariants are protected against write skew by bumping `organizations.membershipVersion` inside the transaction.
+- **Security:** Redis-backed rate limits (global, auth, login per IP+email, refresh, OAuth), signed and hardened cookies, CSRF origin check on cookie endpoints, single-origin CORS, strict Zod validation everywhere, audit log of 26 sensitive actions, `TRUST_PROXY` setting.
+- **Shared contracts:** `roles.ts`, `common.ts`, `auth.ts`, `orgs.ts`; new error codes `INVALID_OR_EXPIRED_TOKEN`, `TOKEN_EXPIRED`, `EMAIL_NOT_VERIFIED`.
+- **Models:** 9 Mongoose models in `server-core/src/models`.
+- **Infra:** Mailpit added to `compose.dev.yml`. `.env.example` extended (placeholders only).
+- **Docs:** exact Google Cloud Console and GitHub OAuth App setup in `SECURITY.md` §3. All other docs updated.
+
+### Decisions
+
+1. **Passport.js** with `session: false` and a custom signed-cookie state store (supports PKCE, keeps the API stateless). Hand-written OAuth was the Phase 1 plan; switched as recommended to the user before this phase. Only one approach is used.
+2. Registration returns `202` for both new and existing emails (enumeration resistance). The consequence is that registering does not log you in.
+3. Login is allowed before email verification. Org creation, inviting and accepting invitations require it.
+4. Access tokens are stateless (≤ 15 min after revocation); revocation is enforced at refresh.
+5. Emails are sent from the API process (fire-and-forget with error logging); they may move to the Phase 7 notifications queue.
+6. Workspace slug is fixed at creation; renaming changes only the name.
+7. Added `mongoose` as a direct API dependency (the API imports `Types` directly).
+
+### Issues found and fixed during the phase
+
+- An OAuth sign-up that crashed between "create user" and "create identity" would have left an account with no way to sign in. Both writes now happen in one transaction.
+- Clearing the signed OAuth cookie wrote a signed empty value; `signed` is now set only when writing.
+- A copied `.env.example` with `GOOGLE_CLIENT_ID=` (empty) failed validation; empty optional values are now treated as unset.
+- Mongoose 9 deprecation of `{ new: true }` replaced with `returnDocument: 'after'`.
+- Integration tests now read `TEST_MONGODB_URI`, not `MONGODB_URI`, so a shell with `.env` loaded cannot point tests at the Atlas database.
+
+### Tests
+
+49 unit and 54 integration tests passed. Typecheck, lint, format and build are clean. A mutation check confirmed the concurrency test fails without the write-conflict guard. A manual end-to-end run against the real API process used real SMTP to Mailpit (details in `TESTING.md` §5). **Not verified:** OAuth against real Google/GitHub (no credentials yet).
+
+### Data safety
+
+All Phase 3 runs used local Docker databases (`flowforge_test_*`, plus `flowforge_manual`, dropped afterwards). `.env` was **not modified** in this phase. With the current `.env` the API refuses to start (missing `JWT_ACCESS_SECRET`, `COOKIE_SECRET`, `API_PUBLIC_URL`), and its `MONGODB_URI` still points to the Atlas `Pingora` database.
+
+### Remaining / prerequisites for Phase 04 (Codex: frontend)
+
+- User: set `MONGODB_URI` to a FlowForge database, add `JWT_ACCESS_SECRET`, `COOKIE_SECRET`, `API_PUBLIC_URL=http://localhost:5173`, and optionally the OAuth credentials.
+- Frontend must implement the web routes the API redirects to: `/auth/callback`, `/login?error=`, `/settings/account`, `/verify-email`, `/reset-password`, `/forgot-password`, `/invitations/accept` (`API_CONTRACTS.md` §2).
+- SPA token handling: access token in memory, single-flight `POST /auth/refresh` (with `credentials: 'include'`) on load and on `TOKEN_EXPIRED`.
+- Git: repository initialized by the user (commit `c19f7fc`, remote `origin`). Phase 3 changes are uncommitted, pending review; `.env` and `prompts.md` verified untracked.

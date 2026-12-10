@@ -43,6 +43,15 @@ services:
       retries: 20
     restart: unless-stopped
 
+  mailpit:
+    # Catches all outgoing email locally (verification, password reset, invitations).
+    # Web inbox: http://localhost:8025
+    image: axllent/mailpit:v1.27
+    ports:
+      - '127.0.0.1:1025:1025'
+      - '127.0.0.1:8025:8025'
+    restart: unless-stopped
+
 volumes:
   mongo-data:
   redis-data:

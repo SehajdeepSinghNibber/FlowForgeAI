@@ -1,6 +1,6 @@
 # FlowForge AI — Architecture
 
-> Status: **Phase 02 implemented:** monorepo, `packages/shared`, `packages/server-core`, API and execution-worker foundations (connections, health, shutdown), web shell, local MongoDB RS + Redis (§14, §14b). Everything else below is still planned. Each phase must mark sections as implemented/changed and record deviations in `IMPLEMENTATION_LOG.md`.
+> Status: **Phase 03 implemented:** authentication, OAuth (Passport), sessions, organizations, workspaces, memberships, invitations, RBAC, tenant isolation, audit logs (§10). **Phase 02:** monorepo, `packages/shared`, `packages/server-core`, API and execution-worker foundations (connections, health, shutdown), web shell, local MongoDB RS + Redis (§14, §14b). Everything else below is still planned. Each phase must mark sections as implemented/changed and record deviations in `IMPLEMENTATION_LOG.md`.
 > Last updated: 2026-12-10
 
 ---
@@ -82,7 +82,7 @@ Mongoose models live in `server-core` because the API, workers and MCP server re
 └─ *.md                          project documentation
 ```
 
-API module layout (only files that are needed): `routes.ts` (Express router + Zod validation + RBAC guards), `service.ts` (business logic), optional `*.test.ts`. No repository/controller/DTO layering beyond that.
+API module layout (only files that are needed): `routes.ts` (Express router + Zod validation + RBAC guards), `service.ts` (business logic), optional `*.test.ts`. Phase 3 modules: `modules/auth` (also `tokens.ts`, `sessions.ts`, `passwords.ts`, `oauth.ts`), `modules/orgs` (also `invitations.ts`), `modules/audit`; cross-cutting helpers in `lib/` and `middleware/`. No repository/controller/DTO layering beyond that.
 
 ## 5. Communication patterns
 
@@ -226,27 +226,41 @@ sequenceDiagram
 
 Raw OAuth tokens never leave the MCP server. External MCP servers (ADV) are connected from the AI worker only if registered by an org admin and on the allowlist, with their credentials stored encrypted.
 
-## 10. Authentication flow (Phase 3)
+## 10. Authentication and tenancy (✅ Phase 3)
+
+**Sessions:** password login and OAuth both end in the same session model: a `sessions` row (refresh-token family) + an `ff_refresh` httpOnly cookie + a 15-minute access JWT returned in JSON. The SPA keeps the access token in memory and calls `POST /auth/refresh` when it expires or on page load.
+
+**OAuth (Passport.js, `session: false`):**
 
 ```mermaid
 sequenceDiagram
-  participant B as Browser
-  participant A as API
-  participant G as Google/GitHub
-  B->>A: GET /auth/oauth/google/start
-  A-->>B: 302 to provider (state + PKCE verifier in signed, httpOnly, 10-min cookie)
+  participant B as Browser (SPA)
+  participant A as API (Passport)
+  participant G as Google / GitHub
+  B->>A: GET /api/v1/auth/oauth/google/start?returnTo=/workflows
+  A-->>B: 302 to provider (state handle + PKCE challenge), Set-Cookie ff_oauth (signed, httpOnly, 10 min)
   B->>G: consent
-  G-->>B: 302 /auth/oauth/google/callback?code&state
-  B->>A: callback
-  A->>A: verify state cookie == state, exchange code (+PKCE)
-  A->>G: token + profile (Google ID token verified via JWKS)
-  A->>A: find auth_identity(provider, providerUserId)
-  alt exists -> login
-  else email matches existing user -> refuse auto-link, ask to log in and link from settings
-  else new user -> create user + identity
-  end
-  A-->>B: set refresh cookie, 302 to /app (access token fetched via /auth/refresh)
+  G-->>B: 302 /api/v1/auth/oauth/google/callback?code&state
+  B->>A: callback (cookie sent: SameSite=Lax top-level GET)
+  A->>A: CookieStateStore.verify: signature, provider, expiry, timing-safe handle; delete cookie
+  A->>G: code + PKCE verifier → access token → profile (verified email)
+  A->>A: resolveOAuthLogin: known identity → login / email collision → refuse / new verified → create (txn)
+  A-->>B: 303 {WEB_ORIGIN}/auth/callback?returnTo=… + Set-Cookie ff_refresh
+  B->>A: POST /api/v1/auth/refresh → {accessToken, user}
 ```
+
+Linking: `POST /auth/oauth/:provider/link` (Bearer) → `{url}` with a 5-minute link JWT → the browser follows it → same flow with `intent=link` → identity attached to that user → 303 `/settings/account?linked=<provider>`.
+
+**Tenancy request pipeline** for `/api/v1/orgs/:orgId/*`:
+
+```mermaid
+graph LR
+  R[request] --> RL[global rate limit] --> AU[requireAuth<br/>Bearer JWT → req.auth] --> TM[requireOrgMember<br/>membership(orgId,userId) → req.tenant<br/>else 404] --> RR[requireRole(min)<br/>else 403] --> H[handler → service(orgId, …)<br/>every query filtered by orgId]
+```
+
+**Data written in Phase 3:** `users`, `auth_identities`, `sessions`, `email_tokens`, `organizations`, `workspaces`, `memberships`, `invitations`, `audit_logs` (see `DATABASE_SCHEMA.md`). Multi-document operations (org creation, OAuth sign-up, invitation acceptance, role change, member removal, workspace deletion) run in MongoDB transactions.
+
+**Email:** `lib/mailer.ts` sends plain-text mail over SMTP (Mailpit locally). Delivery failures are logged and never surfaced to clients. Sending happens in the request process for now; Phase 7 can move it to the `notifications` queue.
 
 ## 11. Payment and coupon flow (Phase 11)
 
@@ -312,18 +326,20 @@ MongoDB, Redis and the MCP server are ClusterIP-only (never exposed through ingr
 
 ## 15. Technology decision record
 
-| Decision                                      | Alternatives considered                  | Reason                                                                                |
-| --------------------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------- |
-| Modular monolith API + separate workers       | Full micro-services                      | Transactional consistency across domains; scaling needs concentrated in workers       |
-| MongoDB replica set                           | Standalone Mongo                         | Multi-document transactions (outbox, coupon) and change streams require it            |
-| Transactional outbox + idempotent handlers    | Direct enqueue after write               | Prevents lost jobs on crash; Redis is not exactly-once                                |
-| JWT access + rotating refresh cookie          | Server sessions                          | Stateless API/Socket.IO auth across replicas; refresh reuse detection limits theft    |
-| Direct OAuth with `jose`                      | Passport.js                              | Two providers only; full control of state/PKCE/linking rules without session coupling |
-| Argon2id                                      | bcrypt                                   | Memory-hard, current OWASP recommendation                                             |
-| MCP server owns third-party credentials       | Pass tokens to AI worker                 | Tokens never enter LLM context or AI worker memory                                    |
-| Razorpay Orders API, one order per period     | Razorpay Subscriptions                   | Simpler, fully testable in test mode                                                  |
-| Socket.IO inside API                          | Separate realtime service                | Avoids another deployable; can be split later if needed                               |
-| Gemini + Groq providers                       | OpenAI/Anthropic                         | Credentials already provisioned in `.env`; provider layer is swappable via LangChain  |
-| TS sources via `development` export condition | Build packages before dev / path aliases | No build step in dev, one resolution rule for tsx, Vite and Vitest; prod uses `dist`  |
-| Hand-written request logging middleware       | `pino-http`                              | ~20 lines; avoids another dependency                                                  |
-| Worker probes on `node:http`                  | Express in workers                       | Workers need two GET routes only                                                      |
+| Decision                                                                             | Alternatives considered                                       | Reason                                                                                                                                                  |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Modular monolith API + separate workers                                              | Full micro-services                                           | Transactional consistency across domains; scaling needs concentrated in workers                                                                         |
+| MongoDB replica set                                                                  | Standalone Mongo                                              | Multi-document transactions (outbox, coupon) and change streams require it                                                                              |
+| Transactional outbox + idempotent handlers                                           | Direct enqueue after write                                    | Prevents lost jobs on crash; Redis is not exactly-once                                                                                                  |
+| JWT access + rotating refresh cookie                                                 | Server sessions                                               | Stateless API/Socket.IO auth across replicas; refresh reuse detection limits theft                                                                      |
+| Passport.js strategies, `session: false`, custom signed-cookie state store (Phase 3) | Hand-written OAuth with `jose`; Passport with express-session | Well-known, less custom protocol code; the cookie store keeps the API stateless and supports PKCE. Linking rules stay in our code (`resolveOAuthLogin`) |
+| `jose` for our own JWTs                                                              | `jsonwebtoken`                                                | Maintained, ESM, explicit algorithm allowlist                                                                                                           |
+| Mongo transactions + org `membershipVersion` bump                                    | Distributed locks                                             | Prevents last-admin write skew with the database we already run                                                                                         |
+| Argon2id                                                                             | bcrypt                                                        | Memory-hard, current OWASP recommendation                                                                                                               |
+| MCP server owns third-party credentials                                              | Pass tokens to AI worker                                      | Tokens never enter LLM context or AI worker memory                                                                                                      |
+| Razorpay Orders API, one order per period                                            | Razorpay Subscriptions                                        | Simpler, fully testable in test mode                                                                                                                    |
+| Socket.IO inside API                                                                 | Separate realtime service                                     | Avoids another deployable; can be split later if needed                                                                                                 |
+| Gemini + Groq providers                                                              | OpenAI/Anthropic                                              | Credentials already provisioned in `.env`; provider layer is swappable via LangChain                                                                    |
+| TS sources via `development` export condition                                        | Build packages before dev / path aliases                      | No build step in dev, one resolution rule for tsx, Vite and Vitest; prod uses `dist`                                                                    |
+| Hand-written request logging middleware                                              | `pino-http`                                                   | ~20 lines; avoids another dependency                                                                                                                    |
+| Worker probes on `node:http`                                                         | Express in workers                                            | Workers need two GET routes only                                                                                                                        |

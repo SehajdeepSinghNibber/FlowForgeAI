@@ -1,6 +1,6 @@
 # FlowForge AI — Security
 
-> Status: **Phase 02:** foundations in place (helmet, single-origin CORS, 1 MB body limit, error masking, log redaction, env validation, localhost-only infra ports). The rest is planned. Controls below are requirements; each implementing phase marks them ✅ with a pointer to the code and test that proves them.
+> Status: **Phase 03:** authentication, OAuth, sessions, RBAC, tenant isolation, rate limiting and audit logging implemented and tested (§2–§5, §7, §11). Phase 2 foundations: helmet, single-origin CORS, 1 MB body limit, error masking, log redaction, env validation, localhost-only infra ports. The rest is planned. Controls below are requirements; each implementing phase marks them ✅ with a pointer to the code and test that proves them.
 
 ## 1. Threat model summary
 
@@ -13,33 +13,73 @@
 | Payments                | price tampering, fake success, coupon reuse/race          | server-side pricing, signature verification, unique partial index, test-mode enforcement                |
 | Webhooks                | spoofing, replay                                          | HMAC verification, timestamp window, delivery dedupe                                                    |
 
-## 2. Authentication
+## 2. Authentication (✅ Phase 3)
 
-- **Passwords:** Argon2id (`argon2` lib defaults: memory ≥ 19 MiB, t=2, p=1), min length 12, max 128, checked against a small common-password list.
-- **Access token:** JWT HS256 signed with `JWT_ACCESS_SECRET`, 15 min, claims `{sub, sid, iat, exp}`. Kept in memory on the client (not localStorage).
-- **Refresh token:** 256-bit random, stored only as SHA-256 hash; httpOnly, `Secure` (prod), `SameSite=Lax`, `Path=/api/v1/auth`; rotated on every use; reuse of a previous token revokes the whole family (theft detection). Absolute session lifetime 30 days.
-- **CSRF:** refresh/logout endpoints rely on `SameSite=Lax` cookie + `Origin` header check against `WEB_ORIGIN`. All other endpoints use Bearer tokens (not ambient credentials).
-- **Email verification** required before creating orgs, inviting or paying. **Password reset** tokens: single-use, 30-min expiry, hashed; reset revokes all sessions. Forgot-password always returns 204 (no user enumeration).
-- **Login rate limits:** per IP and per email (Redis-backed), with generic error messages.
+| Control                | Implementation                                                                                                                                                                                                                                                                                             | Proven by                                                 |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| Password hashing       | Argon2id, OWASP baseline `m=19456 KiB, t=2, p=1` (`modules/auth/passwords.ts`); length 12–128. No common-password list (min length 12 is the control; a breached-password check is a candidate for Phase 14)                                                                                               | `passwords.test.ts`                                       |
+| Timing-safe login      | Unknown email / OAuth-only account still verifies against a dummy Argon2 hash; identical generic error `Invalid email or password`                                                                                                                                                                         | `auth.integration.test.ts` › login                        |
+| No account enumeration | Register always answers `202 {status:"verification_sent"}` (existing owner gets an "account exists" email); forgot-password always `204`                                                                                                                                                                   | `auth.integration.test.ts` › registration, password reset |
+| Access token           | JWT HS256 (`jose`), `JWT_ACCESS_SECRET` ≥ 32 chars, 15 min, `iss=flowforge-api`, `aud=flowforge-web`, claims `sub` (user) + `sid` (session). Expired → `TOKEN_EXPIRED`, anything else → `UNAUTHENTICATED`. Only HS256 accepted (no `alg:none`). Stateless: a revoked session's access token lives ≤ 15 min | `tokens.test.ts`                                          |
+| Refresh token          | 256-bit random, only SHA-256 stored (`sessions` collection). Cookie `ff_refresh`: `HttpOnly`, `Secure` in production, `SameSite=Lax`, `Path=/api/v1/auth`, absolute 30-day expiry. Rotated on every use with an atomic conditional update (one winner among concurrent requests)                           | `auth.integration.test.ts` › refresh token rotation       |
+| Theft detection        | Presenting a previous token revokes the whole session family + audit `auth.refresh_token_reuse`. Exception: the immediately previous token within 10 s (two tabs refreshing) gets a 401 without revocation and without clearing the browser's newer cookie                                                 | same                                                      |
+| CSRF                   | Cookie-authenticated endpoints (`/auth/refresh`, `/auth/logout`) need `SameSite=Lax` cookies and reject a foreign `Origin`. Everything else uses `Authorization: Bearer` (no ambient credentials)                                                                                                          | same                                                      |
+| Email verification     | Single-use, SHA-256-hashed, 24 h token; only the newest link is valid. Login is allowed before verification; creating orgs, inviting and accepting invitations require it (`EMAIL_NOT_VERIFIED`)                                                                                                           | `auth.integration.test.ts`, `tenancy.integration.test.ts` |
+| Password reset         | Single-use 30-min hashed token; reset revokes **all** sessions and marks the email verified (the link proved ownership)                                                                                                                                                                                    | `auth.integration.test.ts` › password reset               |
+| Password change        | Requires the current password (unless the account has none yet); revokes all other sessions                                                                                                                                                                                                                | `auth.integration.test.ts` › change password              |
+| Logout                 | `/auth/logout` revokes the current session; `/auth/logout-all` revokes every session                                                                                                                                                                                                                       | `auth.integration.test.ts` › logout                       |
 
-## 3. OAuth (login and integrations)
+## 3. OAuth (✅ Phase 3 for login; Phase 10 adds integration connections)
 
-- Authorization code flow; **PKCE** (S256) for Google; `state` = 256-bit random stored in a signed httpOnly cookie (10 min) and compared timing-safely in the callback.
-- Google ID token verified via JWKS (`jose`): `iss`, `aud = GOOGLE_CLIENT_ID`, `exp`, `email_verified`.
-- GitHub: primary verified email fetched from `/user/emails`.
+**Approach: Passport.js** (`passport`, `passport-google-oauth20`, `passport-github2`) with `session: false`. No express-session: the API stays stateless and uses the same JWT + refresh-cookie sessions as password login. One isolated `Passport` instance is built in `modules/auth/oauth.ts`; a provider is enabled only when both its client id and secret are configured (`GET /auth/oauth/providers` tells the UI which buttons to show).
+
+- **State / CSRF:** a custom passport-oauth2 state store (`CookieStateStore`) puts a 256-bit `state` handle, the PKCE verifier and the app state (`intent`, `returnTo`, `linkUserId`) into a **signed** (`COOKIE_SECRET`), `HttpOnly`, `SameSite=Lax`, 10-minute cookie `ff_oauth` scoped to `/api/v1/auth/oauth`. The callback compares the handle timing-safely, checks provider and expiry, and deletes the cookie, so state is single-use. Missing, tampered, replayed or cross-provider state → `oauth_state_invalid`, and the provider is never contacted.
+- **PKCE (S256)** for Google. GitHub uses `state` only.
+- **Verified email only:** Google `email_verified`; GitHub primary email from `/user/emails` (`allRawEmails`) with its `verified` flag. Unverified → `oauth_email_unverified`, no account created.
 - **Account linking policy (prevents takeover):**
-  1. Identity `(provider, providerUserId)` already linked → log in that user.
-  2. No identity, but email matches an existing user → **do not link**. Redirect with `account_link_required`; user must log in with their existing method and link from Settings (`intent=link`, requires an active session).
-  3. No identity, no matching email → create user (email marked verified only if the provider asserts it).
-- Cancelled consent (`error=access_denied`) and provider errors map to user-facing error codes; no stack traces.
-- Integration OAuth (Phase 10) uses separate callback URLs and binds `state` to `{orgId, userId, provider}`; only org admins can connect.
-- Redirect targets after login are validated against an allowlist of relative paths (no open redirect).
+  1. Known `(provider, providerUserId)` → sign in its owner.
+  2. Unknown identity whose email matches an existing account → **refused** (`account_link_required`). Nothing is linked and no session is issued.
+  3. Linking happens only from an authenticated session: `POST /auth/oauth/:provider/link` (Bearer) returns a start URL with a 5-minute link token (JWT, separate audience `flowforge-oauth-link`). The callback attaches the identity to that user. An identity already owned by someone else → `identity_in_use`.
+  4. New user + identity + audit entry are created in one transaction.
+- **Cancel / errors:** `error=access_denied` → `oauth_cancelled`; other provider errors and failed code exchange → `oauth_failed` (logged as a warning, never shown). Errors redirect to `{WEB_ORIGIN}/login?error=<code>` (or `/settings/account?error=` for linking).
+- **No open redirect:** `returnTo` must be a same-site relative path (`safeReturnTo`), otherwise `/`.
+- **Unlinking** is refused if it would remove the account's only sign-in method.
+- Provider access tokens from login are **not stored** (login needs only the profile). Storing provider tokens for integrations is Phase 10 (encrypted).
 
-Provider setup steps (exact console clicks, redirect URIs, scopes) are documented in Phase 3 / Phase 10 in `DEPLOYMENT.md` §5.
+### OAuth provider setup
+
+Callback URL pattern: `{API_PUBLIC_URL}/api/v1/auth/oauth/{provider}/callback`. Locally `API_PUBLIC_URL=http://localhost:5173` (the Vite dev server proxies `/api` to the API), so:
+
+- Google: `http://localhost:5173/api/v1/auth/oauth/google/callback`
+- GitHub: `http://localhost:5173/api/v1/auth/oauth/github/callback`
+
+**Google Cloud Console**
+
+1. Open https://console.cloud.google.com/ and create or select a project (e.g. "FlowForge AI Dev").
+2. **APIs & Services → OAuth consent screen** (labelled "Google Auth Platform" in newer consoles): choose **External**, set app name, user support email and developer contact email, then save.
+3. **Data access / Scopes:** add `openid`, `.../auth/userinfo.email`, `.../auth/userinfo.profile`. These are non-sensitive, so no verification is needed.
+4. **Audience / Test users:** while the app is in _Testing_, add the Google accounts allowed to sign in.
+5. **APIs & Services → Credentials → Create credentials → OAuth client ID**, application type **Web application**.
+6. **Authorized JavaScript origins:** `http://localhost:5173` (production: your https web origin).
+7. **Authorized redirect URIs:** `http://localhost:5173/api/v1/auth/oauth/google/callback` (production: `https://<your-domain>/api/v1/auth/oauth/google/callback`). It must match `API_PUBLIC_URL` exactly, including scheme and port.
+8. Create, then copy **Client ID** → `GOOGLE_CLIENT_ID` and **Client secret** → `GOOGLE_CLIENT_SECRET` in `.env`. Restart the API. The log line `oauth providers configured` should list `google`.
+
+**GitHub OAuth App**
+
+1. GitHub → **Settings → Developer settings → OAuth Apps → New OAuth App** (for an organization: Organization settings → Developer settings → OAuth Apps).
+2. **Application name:** FlowForge AI (Dev). **Homepage URL:** `http://localhost:5173`.
+3. **Authorization callback URL:** `http://localhost:5173/api/v1/auth/oauth/github/callback` (production: `https://<your-domain>/api/v1/auth/oauth/github/callback`). GitHub allows one callback URL per OAuth App, so create separate apps for dev and production.
+4. Leave **Enable Device Flow** unchecked. Register the application.
+5. Copy the **Client ID** → `GITHUB_CLIENT_ID`; **Generate a new client secret** → `GITHUB_CLIENT_SECRET` (shown once).
+6. Scopes requested at runtime: `read:user`, `user:email` (needed to read the verified primary email).
+
+**Credential handling:** client secrets live only in `.env` locally or Kubernetes Secrets in production. They are never committed, logged or sent to the browser. Rotate a secret by generating a new one in the provider console, updating the env and restarting; the old secret can then be deleted.
 
 ## 4. Authorization (RBAC)
 
-Org roles: `admin`, `developer`, `viewer`. Enforced on the server by `requireOrgRole(minRole)` middleware after `loadMembership`.
+Org roles: `admin`, `developer`, `viewer`. Enforced on the server (✅ Phase 3) by `requireOrgMember` then `requireRole(min)` (`middleware/tenant.ts`). Proven by `tenancy.integration.test.ts` › role-based access control. Phase 3 implements the rows for members, roles, invitations, workspaces and audit logs; the other rows are enforced as their features arrive.
+
+Additional rules: any member may leave an org (`DELETE /members/:self`). An org must always keep ≥ 1 admin and ≥ 1 workspace; these invariants are checked inside transactions that also bump `organizations.membershipVersion`, so concurrent changes write-conflict instead of both committing (write skew). Verified by a concurrency test, which fails if the guard is removed.
 
 | Capability                                                 | viewer | developer | admin |
 | ---------------------------------------------------------- | ------ | --------- | ----- |
@@ -57,18 +97,19 @@ The frontend hides controls by role for UX only; it is never the enforcement poi
 
 ## 5. Tenant isolation
 
-- Org-scoped URL (`/orgs/:orgId/...`); membership middleware attaches `req.tenant = {orgId, role}`.
+- ✅ Org-scoped URL (`/orgs/:orgId/...`); `requireOrgMember` attaches `req.tenant = {orgId, role}`. Malformed id, unknown org and non-member all return the same 404.
 - Services take `orgId` as an explicit argument and include it in **every** query filter (`findOne({_id, orgId})`), including updates and deletes. Non-member or wrong-org → 404.
 - Referenced IDs inside bodies (agentId in a workflow node, integrationId in an HTTP node, workspaceId) are validated to belong to the same org.
 - Workers read `orgId` from the job, then always load records with `{_id, orgId}`.
 - MCP service tokens carry `orgId`; the MCP server only loads credentials for that org.
 - Socket.IO room joins verify membership.
-- Mandatory automated tests: for every resource type, user of org A gets 404 for org B's resource on read, update, delete, execute.
+- Mandatory automated tests: for every resource type, user of org A gets 404 for org B's resource on read, update, delete, execute. ✅ Phase 3 covers orgs, workspaces, members, invitations and audit logs, including org B's ids used through org A's URL (`tenancy.integration.test.ts` › cross-tenant isolation).
 
 ## 6. Secrets & credential encryption
 
 - No secret in git, images, frontend bundle or logs. `.env` is git-ignored; `.env.example` contains placeholders only.
-- **⚠️ Current state (Phase 2):** `.gitignore` excludes `.env*` (except `.env.example`), keys, certificates and K8s secret manifests. The folder is still not a git repository. The root `.env` holds real keys, including ones that look like they belong to another project (Cloudinary, Upstash, Mailtrap, JWT secret), and its `MONGODB_URI` points to an Atlas cluster whose default database is `Pingora`. FlowForge must use its own database before Phase 3 writes data. Rotate any key that was ever shared.
+- **⚠️ Current state (Phase 2):** `.gitignore` excludes `.env*` (except `.env.example`), keys, certificates and K8s secret manifests. The folder is still not a git repository. The root `.env` holds real keys, including ones that look like they belong to another project (Cloudinary, Upstash, Mailtrap, JWT secret), and its `MONGODB_URI` points to an Atlas cluster whose default database is `Pingora`. FlowForge must use its own database: Phase 3 was developed and tested **only** against the local Docker database, and the API still refuses to start with the current `.env` because the Phase 3 secrets are missing. Rotate any key that was ever shared.
+- Phase 3 secrets: `JWT_ACCESS_SECRET`, `COOKIE_SECRET` (≥ 32 chars each, random, different per environment) and OAuth client secrets. Rotating `JWT_ACCESS_SECRET` invalidates outstanding access tokens (clients refresh). Rotating `COOKIE_SECRET` invalidates in-flight OAuth state cookies only.
 - Integration credentials: AES-256-GCM, random 96-bit IV per value, auth tag stored, `keyId` stored to support key rotation (`CREDENTIALS_ENCRYPTION_KEYS` = JSON map of `keyId → base64 32-byte key`, `CREDENTIALS_ACTIVE_KEY_ID`). Re-encryption job on rotation.
 - Decryption allowed only in: MCP server (GitHub/Slack/Google tools), execution worker (custom-API auth for HTTP node, Slack notifications). Never in API responses.
 - pino `redact` paths: `authorization`, `cookie`, `password`, `*.token`, `*.accessToken`, `*.refreshToken`, `*.secret`, `razorpay_signature`.
@@ -78,7 +119,18 @@ The frontend hides controls by role for UX only; it is never the enforcement poi
 
 - Zod `.strict()` schemas on every body/query/params; unknown keys rejected.
 - `helmet`, JSON body limit (1 MB; webhooks 5 MB raw), CORS restricted to `WEB_ORIGIN` with credentials.
-- Rate limiting (Redis store): global per IP, stricter on auth, webhooks per `publicId`, execution creation per org.
+- ✅ Rate limiting (`express-rate-limit` + `rate-limit-redis`, shared across replicas, `draft-8` `RateLimit-*` headers, 429 `RATE_LIMITED` envelope). Phase 3 limits (`env.ts` `DEFAULT_RATE_LIMITS`):
+
+  | Limiter | Applies to                                                                          | Limit       |
+  | ------- | ----------------------------------------------------------------------------------- | ----------- |
+  | global  | every `/api/v1` request, per IP                                                     | 600 / min   |
+  | auth    | register, verify-email (+resend), forgot/reset password, per IP                     | 20 / 15 min |
+  | login   | login, per IP **and** email (one attacker cannot lock a victim out from everywhere) | 10 / 15 min |
+  | refresh | refresh, per IP                                                                     | 60 / min    |
+  | oauth   | OAuth start and callback, per IP                                                    | 30 / min    |
+
+  Later phases add webhooks (per `publicId`) and execution creation (per org). `TRUST_PROXY` must equal the number of proxies in front of the API, or client IPs are wrong (too high allows `X-Forwarded-For` spoofing).
+
 - Mongo injection: schemas reject objects where strings are expected; never pass user objects straight into query filters.
 - Workflow definitions: size/node/edge limits; template expressions use a restricted path resolver (no `eval`/`Function`).
 
@@ -115,7 +167,9 @@ The frontend hides controls by role for UX only; it is never the enforcement poi
 
 ## 11. Audit logging
 
-Recorded actions (append-only `audit_logs`): login success/failure (rate-limited aggregation), password change/reset, identity link/unlink, org/workspace changes, member role changes/removal, invitation create/accept/revoke, workflow publish/activate/deactivate/delete, approval decisions, integration connect/disconnect/rotate, MCP server register/remove, tool invocations (separate `tool_invocations`), payment verified/failed, coupon reserved/redeemed/released.
+✅ Phase 3 records (append-only `audit_logs`; no update/delete code paths; actor, IP, user agent, org, target and metadata): `user.registered` (password/google/github), `auth.register_existing_email`, `user.email_verified`, `auth.login_succeeded`, `auth.login_failed` (with the attempted email), `auth.logout`, `auth.logout_all`, `auth.refresh_token_reuse`, `auth.password_reset_requested`, `auth.password_reset`, `auth.password_changed`, `auth.password_set`, `auth.oauth_link_required`, `identity.linked`, `identity.unlinked`, `org.created`, `org.updated`, `workspace.created/updated/deleted`, `member.role_changed`, `member.removed`, `member.left`, `invitation.created/revoked/accepted`. Org admins read their org's entries via `GET /orgs/:orgId/audit-logs`.
+
+Planned by later phases: workflow publish/activate/deactivate/delete, approval decisions, integration connect/disconnect/rotate, MCP server register/remove, tool invocations (separate `tool_invocations`), payment verified/failed, coupon reserved/redeemed/released.
 
 ## 12. Known gaps / to verify in later phases
 

@@ -1,6 +1,6 @@
 # FlowForge AI — API Contracts
 
-> Status: **Phase 02:** only §1 Health is implemented (API and execution worker). Everything else is planned. Implementing phases must update each entry to match reality (mark ✅ implemented). Request/response schemas are Zod schemas exported from `packages/shared` and are the single source of truth; this document summarizes them.
+> Status: **Phase 03:** §1 Health, §2 Auth and §3 Organizations are implemented. Everything else is planned. Implementing phases must update each entry to match reality (mark ✅ implemented). Request/response schemas are Zod schemas exported from `packages/shared` and are the single source of truth; this document summarizes them.
 
 ## Conventions
 
@@ -36,47 +36,58 @@ Schemas: `healthResponseSchema`, `readinessResponseSchema` in `packages/shared/s
 ### Implemented cross-cutting behaviour (Phase 2)
 
 - Every response carries `x-request-id`; unknown routes return `404 NOT_FOUND`; malformed JSON `400 BAD_REQUEST`; bodies > 1 MB `413 PAYLOAD_TOO_LARGE`; unexpected errors `500 INTERNAL_ERROR` with no internals.
-- Implemented error codes (`shared/errors.ts`): `BAD_REQUEST`, `VALIDATION_FAILED`, `UNAUTHENTICATED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`, `PAYLOAD_TOO_LARGE`, `RATE_LIMITED`, `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`. Domain codes in the table above are added by their phases.
+- Implemented error codes (`shared/errors.ts`): `BAD_REQUEST`, `VALIDATION_FAILED`, `INVALID_OR_EXPIRED_TOKEN` (400), `UNAUTHENTICATED`, `TOKEN_EXPIRED` (401, refresh and retry), `FORBIDDEN`, `EMAIL_NOT_VERIFIED` (403), `NOT_FOUND`, `CONFLICT`, `PAYLOAD_TOO_LARGE`, `RATE_LIMITED`, `SERVICE_UNAVAILABLE`, `INTERNAL_ERROR`. Domain codes in the table above are added by their phases.
 - CORS: only `WEB_ORIGIN`, credentials allowed. Helmet default headers.
 
-## 2. Auth (Phase 3)
+## 2. Auth (✅ Phase 3)
 
-| Method | Path                             | Auth                            | Body → Response                                                                                       |
-| ------ | -------------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| POST   | `/auth/register`                 | none                            | `{email, password(min 12), name}` → `201 {user}` + verification email                                 |
-| POST   | `/auth/login`                    | none                            | `{email, password}` → `200 {accessToken, user}` + refresh cookie                                      |
-| POST   | `/auth/refresh`                  | refresh cookie                  | → `200 {accessToken}` + rotated cookie; reuse detected → `401` and family revoked                     |
-| POST   | `/auth/logout`                   | refresh cookie                  | → `204`, session revoked                                                                              |
-| POST   | `/auth/logout-all`               | Bearer                          | → `204`                                                                                               |
-| POST   | `/auth/verify-email`             | none                            | `{token}` → `204`                                                                                     |
-| POST   | `/auth/verify-email/resend`      | Bearer                          | → `204`                                                                                               |
-| POST   | `/auth/password/forgot`          | none                            | `{email}` → `204` always (no enumeration)                                                             |
-| POST   | `/auth/password/reset`           | none                            | `{token, password}` → `204`, all sessions revoked                                                     |
-| GET    | `/auth/oauth/:provider/start`    | none or Bearer (`?intent=link`) | `302` to provider. `provider ∈ {google, github}`                                                      |
-| GET    | `/auth/oauth/:provider/callback` | state cookie                    | `302` to `/app` or `/login?error=<code>` (`oauth_cancelled`, `oauth_failed`, `account_link_required`) |
-| GET    | `/me`                            | Bearer                          | `{user, identities[], memberships[{orgId, orgName, role}]}`                                           |
-| PATCH  | `/me`                            | Bearer                          | `{name?, avatarUrl?}` → `{user}`                                                                      |
-| POST   | `/me/password`                   | Bearer                          | `{currentPassword?, newPassword}` → `204`                                                             |
-| DELETE | `/me/identities/:provider`       | Bearer                          | → `204` (refused if it is the last login method)                                                      |
+Schemas: `packages/shared/src/auth.ts`. All bodies are strict (unknown keys → `400 VALIDATION_FAILED`). Emails are trimmed and lowercased. `AuthTokenResponse` = `{ accessToken, expiresIn: 900, user: UserDto }`; `UserDto` = `{ id, email, name, avatarUrl, emailVerified, hasPassword, createdAt }`.
 
-## 3. Organizations, workspaces, members (Phase 3)
+| Method | Path                             | Auth                                        | Rate limit       | Body → Response                                                                                                                                                                                                 |
+| ------ | -------------------------------- | ------------------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| POST   | `/auth/register`                 | none                                        | auth             | `{email, password (12–128), name (1–100)}` → `202 {status:"verification_sent"}` **always** (no enumeration); verification email (24 h) or "account exists" email                                                |
+| POST   | `/auth/login`                    | none                                        | login (IP+email) | `{email, password}` → `200 AuthTokenResponse` + `Set-Cookie ff_refresh`; `401 UNAUTHENTICATED "Invalid email or password"`; `403` if disabled                                                                   |
+| POST   | `/auth/refresh`                  | `ff_refresh` cookie; foreign `Origin` → 403 | refresh          | → `200 AuthTokenResponse` + rotated cookie. `401` when missing/expired/revoked (cookie cleared), on reuse (family revoked, cookie cleared) or concurrent-tab race (cookie kept)                                 |
+| POST   | `/auth/logout`                   | cookie; foreign `Origin` → 403              | —                | → `204`, session revoked, cookie cleared                                                                                                                                                                        |
+| POST   | `/auth/logout-all`               | Bearer                                      | —                | → `204`, all sessions revoked                                                                                                                                                                                   |
+| POST   | `/auth/verify-email`             | none                                        | auth             | `{token}` → `204`; `400 INVALID_OR_EXPIRED_TOKEN`                                                                                                                                                               |
+| POST   | `/auth/verify-email/resend`      | Bearer                                      | auth             | → `204` (no-op when already verified)                                                                                                                                                                           |
+| POST   | `/auth/password/forgot`          | none                                        | auth             | `{email}` → `204` always; reset email (30 min) only for active accounts                                                                                                                                         |
+| POST   | `/auth/password/reset`           | none                                        | auth             | `{token, password}` → `204`; all sessions revoked; `400 INVALID_OR_EXPIRED_TOKEN`                                                                                                                               |
+| GET    | `/auth/oauth/providers`          | none                                        | global           | → `{providers: ("google"\|"github")[]}`, only configured ones                                                                                                                                                   |
+| POST   | `/auth/oauth/:provider/link`     | Bearer                                      | global           | → `{url}`: start URL with a 5-minute link token; `404` if provider not configured                                                                                                                               |
+| GET    | `/auth/oauth/:provider/start`    | none (link: `linkToken`)                    | oauth            | `?intent=login\|link&returnTo=/path&linkToken=` → `302` to provider + `Set-Cookie ff_oauth`                                                                                                                     |
+| GET    | `/auth/oauth/:provider/callback` | `ff_oauth` cookie                           | oauth            | → `303 {WEB_ORIGIN}/auth/callback?returnTo=…` + `ff_refresh` (login) · `303 {WEB_ORIGIN}/settings/account?linked=<provider>` (link) · `303 {WEB_ORIGIN}/login?error=<code>` or `/settings/account?error=<code>` |
+| GET    | `/me`                            | Bearer                                      | global           | → `MeResponse {user, identities[{provider,email,linkedAt}], memberships[{orgId,orgName,orgSlug,role}]}`                                                                                                         |
+| PATCH  | `/me`                            | Bearer                                      | global           | `{name?, avatarUrl? (https or null)}` → `{user}`                                                                                                                                                                |
+| POST   | `/me/password`                   | Bearer                                      | global           | `{currentPassword?, newPassword}` → `204`; `403` wrong current password; other sessions revoked                                                                                                                 |
+| DELETE | `/me/identities/:provider`       | Bearer                                      | global           | → `204`; `409` if it is the only sign-in method; `404` if not linked                                                                                                                                            |
 
-| Method       | Path                            | Role        | Notes                                                                                 |
-| ------------ | ------------------------------- | ----------- | ------------------------------------------------------------------------------------- |
-| POST         | `/orgs`                         | any user    | `{name}` → `201 {org}`; creator = admin, default workspace created, Free subscription |
-| GET          | `/orgs/:orgId`                  | V           |                                                                                       |
-| PATCH        | `/orgs/:orgId`                  | A           | `{name}`                                                                              |
-| GET          | `/orgs/:orgId/workspaces`       | V           |                                                                                       |
-| POST         | `/orgs/:orgId/workspaces`       | A           | `{name}`                                                                              |
-| PATCH/DELETE | `/orgs/:orgId/workspaces/:wsId` | A           | delete refused if non-empty                                                           |
-| GET          | `/orgs/:orgId/members`          | V           |                                                                                       |
-| PATCH        | `/orgs/:orgId/members/:userId`  | A           | `{role}`; last admin cannot be demoted                                                |
-| DELETE       | `/orgs/:orgId/members/:userId`  | A (or self) |                                                                                       |
-| POST         | `/orgs/:orgId/invitations`      | A           | `{email, role}` → `201` email sent                                                    |
-| GET          | `/orgs/:orgId/invitations`      | A           |                                                                                       |
-| DELETE       | `/orgs/:orgId/invitations/:id`  | A           | revoke                                                                                |
-| POST         | `/invitations/accept`           | Bearer      | `{token}`; invitation email must equal verified user email                            |
-| GET          | `/orgs/:orgId/audit-logs`       | A           | paginated                                                                             |
+OAuth `error` codes (`OAUTH_ERROR_CODES` in shared): `oauth_cancelled`, `oauth_failed`, `oauth_state_invalid`, `oauth_provider_unavailable`, `oauth_email_unverified`, `account_link_required`, `identity_in_use`, `account_disabled`.
+
+Web routes the API redirects to (built in Phase 4): `/auth/callback`, `/login`, `/settings/account`, `/verify-email?token=`, `/reset-password?token=`, `/invitations/accept?token=`, `/forgot-password`.
+
+## 3. Organizations, workspaces, members, invitations (✅ Phase 3)
+
+Schemas: `packages/shared/src/orgs.ts`. Every `/orgs/:orgId/*` route runs requireAuth → requireOrgMember (non-member, unknown or malformed id → **404**) → requireRole (→ **403**). V = viewer+, A = admin.
+
+| Method | Path                                     | Role                            | Notes                                                                                                                                         |
+| ------ | ---------------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| POST   | `/orgs`                                  | any user, **verified email**    | `{name (2–80)}` → `201 OrgDto {id,name,slug,createdAt}`; creator = admin; workspace "Default" created (transaction)                           |
+| GET    | `/orgs/:orgId`                           | V                               | `OrgDto`                                                                                                                                      |
+| PATCH  | `/orgs/:orgId`                           | A                               | `{name}` → `OrgDto`                                                                                                                           |
+| GET    | `/orgs/:orgId/workspaces`                | V                               | `{items: WorkspaceDto[]}`                                                                                                                     |
+| POST   | `/orgs/:orgId/workspaces`                | A                               | `{name}` → `201 WorkspaceDto`; `409` same slug                                                                                                |
+| PATCH  | `/orgs/:orgId/workspaces/:workspaceId`   | A                               | `{name}` → `WorkspaceDto` (slug is stable)                                                                                                    |
+| DELETE | `/orgs/:orgId/workspaces/:workspaceId`   | A                               | `204`; `409` if it is the last workspace                                                                                                      |
+| GET    | `/orgs/:orgId/members`                   | V                               | `{items: MemberDto[] {userId,email,name,role,joinedAt}}`                                                                                      |
+| PATCH  | `/orgs/:orgId/members/:userId`           | A                               | `{role}` → `204`; `409` would leave no admin                                                                                                  |
+| DELETE | `/orgs/:orgId/members/:userId`           | A, or any member for themselves | `204`; `409` would leave no admin                                                                                                             |
+| GET    | `/orgs/:orgId/invitations`               | A                               | pending only, `{items: InvitationDto[]}`                                                                                                      |
+| POST   | `/orgs/:orgId/invitations`               | A, **verified email**           | `{email, role}` → `201 InvitationDto`; replaces a pending invite for the same email; `409` already a member; email with 7-day single-use link |
+| DELETE | `/orgs/:orgId/invitations/:invitationId` | A                               | `204` revoke                                                                                                                                  |
+| POST   | `/invitations/accept`                    | Bearer, **verified email**      | `{token}` → `{orgId, role}`; `403` if signed in with a different email; `400 INVALID_OR_EXPIRED_TOKEN`; `409` already a member                |
+| GET    | `/orgs/:orgId/audit-logs`                | A                               | `?limit (1–100, default 20)&cursor` → `{items: AuditLogDto[], nextCursor}` newest first                                                       |
 
 ## 4. Workflows (Phase 5)
 

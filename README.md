@@ -4,10 +4,10 @@ Multi-tenant SaaS platform for building, running and monitoring AI-powered workf
 Visual workflows, configurable AI agents, MCP tool integrations and a distributed, recoverable
 execution engine.
 
-> **Status: Phase 02 — repository foundation.** The monorepo, shared contracts, conventions, local
-> infrastructure and health checks are in place. Product features (auth, workflows, agents,
-> billing, …) arrive in later phases. See `PROJECT_BIBLE.md` for scope and `IMPLEMENTATION_LOG.md`
-> for progress.
+> **Status: Phase 03: authentication, OAuth and multi-tenancy (API).** Email/password and
+> Google/GitHub sign-in, rotating sessions, organizations, workspaces, roles, invitations, tenant
+> isolation, rate limiting and audit logs are implemented and tested in the API. The web UI for
+> them arrives in Phase 4. See `PROJECT_BIBLE.md` for scope and `IMPLEMENTATION_LOG.md` for progress.
 
 ## Repository layout
 
@@ -36,8 +36,10 @@ npm install
 
 # 2. Configure environment
 cp .env.example .env        # then edit values; never commit .env
+#    Required: JWT_ACCESS_SECRET and COOKIE_SECRET (generate each with the command in .env.example).
+#    Optional: Google/GitHub OAuth credentials (setup steps in SECURITY.md section 3).
 
-# 3. Start MongoDB (single-node replica set) and Redis; waits until both are healthy
+# 3. Start MongoDB (single-node replica set), Redis and Mailpit; waits until all are healthy
 npm run infra:up
 
 # 4. Start the services you need, each in its own terminal (each runs independently)
@@ -47,6 +49,8 @@ npm run dev:web                   # http://localhost:5173 (proxies /api, /health
 ```
 
 Open http://localhost:5173 to see the live readiness of the API and its dependencies.
+
+All email (verification, password reset, invitations) lands in the Mailpit inbox at http://localhost:8025.
 
 Stop the infrastructure with `npm run infra:down` (data is kept in Docker volumes).
 
@@ -59,6 +63,7 @@ Stop the infrastructure with `npm run infra:down` (data is kept in Docker volume
 | Web (Vite)              | 5173                  | proxies to `http://localhost:$PORT`                    |
 | MongoDB (Docker)        | 27018 → 27017         | 27018 avoids clashing with a locally installed MongoDB |
 | Redis (Docker)          | 6379                  |                                                        |
+| Mailpit SMTP / inbox    | 1025 / 8025           | local email catcher                                    |
 
 All Docker ports are bound to `127.0.0.1` only.
 

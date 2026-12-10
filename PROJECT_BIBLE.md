@@ -2,7 +2,7 @@
 
 > Single source of truth for FlowForge AI. Every Claude Code / Codex session must read this file, `ARCHITECTURE.md`, `IMPLEMENTATION_LOG.md` and `FILE_MAP.md` before changing anything.
 >
-> Status: **Phase 02 complete (repository foundation).** Monorepo, shared contracts, conventions, local infrastructure and health checks exist; no product features yet.
+> Status: **Phase 03 complete (authentication, OAuth, multi-tenancy).** Feature catalogue §3.1 and §3.2 are implemented in the API (no UI yet; that is Phase 4).
 > Last updated: 2026-12-10
 
 ---
@@ -51,27 +51,27 @@ Teams want to automate work that mixes deterministic steps (HTTP calls, branchin
 
 ## 2. Technology decisions (locked)
 
-| Concern           | Choice                                                                 | Notes                                                         |
-| ----------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------- |
-| Language          | TypeScript everywhere                                                  | Strict mode                                                   |
-| Frontend          | React + Vite + Tailwind CSS                                            | `apps/web`                                                    |
-| Workflow editor   | React Flow (`@xyflow/react`)                                           | Visualization/config only                                     |
-| Backend           | Node.js + Express                                                      | `services/api`                                                |
-| Database          | MongoDB + Mongoose                                                     | Must run as a **replica set** (transactions, change streams)  |
-| Queue             | Redis + BullMQ                                                         | Transport only                                                |
-| AI                | LangChain.js + LangGraph.js                                            | Providers via env credentials                                 |
-| LLM providers     | Google Gemini, Groq (keys already present in `.env`)                   | Provider/model allowlist in config; others can be added later |
-| MCP               | Official MCP TypeScript SDK (`@modelcontextprotocol/sdk`)              | Client + servers                                              |
-| Real-time         | Socket.IO                                                              | Hosted in API, fed by Redis pub/sub                           |
-| Validation        | Zod                                                                    | Shared FE/BE schemas in `packages/shared`                     |
-| Auth crypto       | `argon2` (Argon2id), `jose` (JWT + Google ID token JWKS verification)  | Direct OAuth 2.0 implementation, no Passport                  |
-| Email             | Nodemailer over SMTP; Mailpit locally                                  |                                                               |
-| Logging           | pino (structured JSON)                                                 |                                                               |
-| Metrics / tracing | prom-client, OpenTelemetry → Prometheus / Grafana (+ Tempo for traces) | Phase 14                                                      |
-| Payments          | Razorpay **test mode**                                                 | Live keys rejected at startup                                 |
-| Tests             | Vitest, Supertest, Playwright, k6                                      |                                                               |
-| Packaging         | npm workspaces monorepo                                                |                                                               |
-| Containers        | Docker, Docker Compose, Kubernetes (Minikube locally)                  |                                                               |
+| Concern           | Choice                                                                                                                                                                 | Notes                                                         |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Language          | TypeScript everywhere                                                                                                                                                  | Strict mode                                                   |
+| Frontend          | React + Vite + Tailwind CSS                                                                                                                                            | `apps/web`                                                    |
+| Workflow editor   | React Flow (`@xyflow/react`)                                                                                                                                           | Visualization/config only                                     |
+| Backend           | Node.js + Express                                                                                                                                                      | `services/api`                                                |
+| Database          | MongoDB + Mongoose                                                                                                                                                     | Must run as a **replica set** (transactions, change streams)  |
+| Queue             | Redis + BullMQ                                                                                                                                                         | Transport only                                                |
+| AI                | LangChain.js + LangGraph.js                                                                                                                                            | Providers via env credentials                                 |
+| LLM providers     | Google Gemini, Groq (keys already present in `.env`)                                                                                                                   | Provider/model allowlist in config; others can be added later |
+| MCP               | Official MCP TypeScript SDK (`@modelcontextprotocol/sdk`)                                                                                                              | Client + servers                                              |
+| Real-time         | Socket.IO                                                                                                                                                              | Hosted in API, fed by Redis pub/sub                           |
+| Validation        | Zod                                                                                                                                                                    | Shared FE/BE schemas in `packages/shared`                     |
+| Auth              | Passport.js (`passport-google-oauth20`, `passport-github2`), `argon2` (Argon2id), `jose` (JWT), `cookie-parser`, `express-rate-limit` + `rate-limit-redis`, Nodemailer | Passport without server sessions (decided Phase 3)            |
+| Email             | Nodemailer over SMTP; Mailpit locally                                                                                                                                  |                                                               |
+| Logging           | pino (structured JSON)                                                                                                                                                 |                                                               |
+| Metrics / tracing | prom-client, OpenTelemetry → Prometheus / Grafana (+ Tempo for traces)                                                                                                 | Phase 14                                                      |
+| Payments          | Razorpay **test mode**                                                                                                                                                 | Live keys rejected at startup                                 |
+| Tests             | Vitest, Supertest, Playwright, k6                                                                                                                                      |                                                               |
+| Packaging         | npm workspaces monorepo                                                                                                                                                |                                                               |
+| Containers        | Docker, Docker Compose, Kubernetes (Minikube locally)                                                                                                                  |                                                               |
 
 Any deviation requires updating `ARCHITECTURE.md` with a justification.
 

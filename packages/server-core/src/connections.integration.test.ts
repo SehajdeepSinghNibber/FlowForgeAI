@@ -7,8 +7,8 @@ import { connectRedis, pingRedis, type Redis } from './redis.js';
 
 const logger = createLogger({ service: 'test', level: 'silent' });
 const MONGODB_URI =
-  process.env.MONGODB_URI ?? 'mongodb://localhost:27018/flowforge_test?directConnection=true';
-const REDIS_URL = process.env.REDIS_URL ?? 'redis://localhost:6379';
+  process.env.TEST_MONGODB_URI ?? 'mongodb://localhost:27018/flowforge_test?directConnection=true';
+const REDIS_URL = process.env.TEST_REDIS_URL ?? 'redis://localhost:6379';
 
 describe('MongoDB and Redis connections', () => {
   let redis: Redis;

@@ -8,12 +8,18 @@ import {
 import { AppError, createLogger, type ReadinessCheck } from '@flowforge/server-core';
 import { createApp } from './app.js';
 import { errorHandler } from './middleware/error-handler.js';
+import { TEST_CONFIG, WEB_ORIGIN } from './test/helpers.js';
 
 const logger = createLogger({ service: 'api-test', level: 'silent' });
-const WEB_ORIGIN = 'http://localhost:5173';
 
 function buildApp(checks: Record<string, ReadinessCheck> = { mongo: async () => {} }) {
-  return createApp({ logger, webOrigin: WEB_ORIGIN, readinessChecks: checks });
+  return createApp({
+    logger,
+    config: TEST_CONFIG,
+    mailer: { send: async () => {} },
+    redis: null,
+    readinessChecks: checks,
+  });
 }
 
 describe('health endpoints', () => {

@@ -5,3 +5,4 @@ export * from './mongo.js';
 export * from './readiness.js';
 export * from './redis.js';
 export * from './shutdown.js';
+export * from './models/index.js';
