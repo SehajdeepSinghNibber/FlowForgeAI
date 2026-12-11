@@ -33,6 +33,8 @@ const workflowSchema = new Schema(
       ),
       default: null,
     },
+    /** Written by the engine so that concurrent checks of `maxConcurrentExecutions` conflict. */
+    slotVersion: { type: Number, default: 0 },
     ownerId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     createdBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     updatedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },

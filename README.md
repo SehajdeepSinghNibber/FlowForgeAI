@@ -4,19 +4,18 @@ Multi-tenant SaaS platform for building, running and monitoring AI-powered workf
 Visual workflows, configurable AI agents, MCP tool integrations and a distributed, recoverable
 execution engine.
 
-> **Status: Phase 06 workflow builder implemented.** The web app creates and loads workflows,
-> configures the shared node types in React Flow, saves drafts with optimistic revisions, and calls
-> the backend to validate, publish, and activate them. Nothing executes yet: the engine and manual
-> execution API arrive in Phase 07. Agent, integration, execution-history, and billing screens are
-> still placeholders. See `PROJECT_BIBLE.md` for scope and
-> `IMPLEMENTATION_LOG.md` for progress.
+> **Status: Phase 07 execution engine implemented.** Published workflows run on queue-driven workers,
+> started by hand (API), webhook or schedule, with retries, crash recovery, cancellation and
+> approvals. The web editor builds, publishes and activates workflows, but its "Run now" button and
+> execution screens are not connected yet. Agents, integrations and billing do not exist yet. See
+> `PROJECT_BIBLE.md` for scope and `IMPLEMENTATION_LOG.md` for progress.
 
 ## Repository layout
 
 ```
 apps/web/                    React + Vite + Tailwind SPA
-services/api/                Express REST API (Socket.IO gateway from Phase 7)
-workers/execution-worker/    Queue-driven workflow execution (queues from Phase 7)
+services/api/                Express REST API (Socket.IO gateway planned)
+workers/execution-worker/    Queue-driven workflow execution (BullMQ)
 packages/shared/             Isomorphic Zod schemas, types and API contracts
 packages/server-core/        Node-only infra: env, logging, errors, MongoDB, Redis, readiness, shutdown
 infra/docker/                Local development infrastructure (MongoDB replica set, Redis)
@@ -46,9 +45,11 @@ npm run infra:up
 
 # 4. Start the services you need, each in its own terminal (each runs independently)
 npm run dev:api                   # http://localhost:4000 (or $PORT)
-npm run dev:execution-worker      # probes on http://localhost:9101
+npm run dev:execution-worker      # runs executions; probes and queue statistics on http://localhost:9101
 npm run dev:web                   # http://localhost:5173 (proxies /api, /healthz, /readyz to the API)
 ```
+
+Workflows only run while at least one execution worker is running. Executions started before that wait.
 
 Open http://localhost:5173 to use the web app. Check `http://localhost:4000/readyz` for API and dependency readiness.
 
@@ -57,7 +58,7 @@ The web app uses browser routes for `/`, `/signup`, `/login`, `/forgot-password`
 workspace. Workflow routes include `/app/workflows`, `/app/workflows/new`, and
 `/app/workflows/:workflowId`. The workflow editor stores workflow definitions and visual positions;
 backend validation, publishing, activation, and execution remain authoritative. Manual execution is
-disabled until the execution API ships. Other product modules remain read-only until their APIs ship.
+available through the API only (`API_CONTRACTS.md` §5) until the web app uses it. Other product modules remain read-only until their APIs ship.
 
 All email (verification, password reset, invitations) lands in the Mailpit inbox at http://localhost:8025.
 

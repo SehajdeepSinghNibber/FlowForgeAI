@@ -17,6 +17,8 @@ import { requestContext } from './middleware/request-context.js';
 import { createOAuth, type OAuthSetup } from './modules/auth/oauth.js';
 import { createAuthRouter, createMeRouter } from './modules/auth/routes.js';
 import { createTokenService } from './modules/auth/tokens.js';
+import { createExecutionRouter } from './modules/executions/routes.js';
+import { createHookRouter } from './modules/hooks/routes.js';
 import { createOrgRouter } from './modules/orgs/routes.js';
 import { createWorkflowRouter } from './modules/workflows/routes.js';
 import { noReferences, type WorkflowReferences } from './modules/workflows/validation.js';
@@ -39,8 +41,9 @@ export interface AppDependencies {
 
 /**
  * Builds the Express app without opening sockets or connections, so tests can inject
- * dependencies. Middleware order: request context → security headers → CORS → cookies → body →
- * probes → global rate limit → routers → 404 → error envelope.
+ * dependencies. Middleware order: request context → security headers → CORS → cookies → inbound
+ * webhooks (raw body, own rate limit) → body → probes → global rate limit → routers → 404 → error
+ * envelope.
  */
 export function createApp(deps: AppDependencies): Express {
   const { logger, config } = deps;
@@ -50,11 +53,14 @@ export function createApp(deps: AppDependencies): Express {
   const tokens = createTokenService(config.jwtAccessSecret);
   const oauth = deps.oauth ?? createOAuth(config);
   const limiter = createRateLimiterFactory(deps.redis, deps.rateLimitPrefix);
+  const cipher = createCredentialCipher(config.credentials);
+  const { rateLimits } = config;
 
   app.use(requestContext(logger));
   app.use(helmet());
   app.use(cors({ origin: config.webOrigin, credentials: true }));
   app.use(cookieParser(config.cookieSecret));
+  app.use(API_BASE_PATH, createHookRouter({ cipher, limiter, rateLimits }));
   app.use(express.json({ limit: '1mb' }));
 
   app.use(healthRouter('api', deps.readinessChecks));
@@ -70,10 +76,11 @@ export function createApp(deps: AppDependencies): Express {
     createWorkflowRouter({
       tokens,
       references: deps.workflowReferences ?? noReferences,
-      cipher: createCredentialCipher(config.credentials),
+      cipher,
       apiPublicUrl: config.apiPublicUrl,
     }),
   );
+  app.use(API_BASE_PATH, createExecutionRouter({ tokens, limiter, rateLimits }));
   app.use(
     API_BASE_PATH,
     createOrgRouter({ tokens, mailer: deps.mailer, logger, webOrigin: config.webOrigin }),

@@ -1,6 +1,6 @@
 # FlowForge AI — Security
 
-> Status: **Phase 03:** authentication, OAuth, sessions, RBAC, tenant isolation, rate limiting and audit logging implemented and tested (§2–§5, §7, §11). **Phase 05:** workflow authorization, definition validation and encrypted webhook secrets (§4–§8, §11). Phase 2 foundations: helmet, single-origin CORS, 1 MB body limit, error masking, log redaction, env validation, localhost-only infra ports. The rest is planned. Controls below are requirements; each implementing phase marks them ✅ with a pointer to the code and test that proves them.
+> Status: **Phase 03:** authentication, OAuth, sessions, RBAC, tenant isolation, rate limiting and audit logging implemented and tested (§2–§5, §7, §11). **Phase 05:** workflow authorization, definition validation and encrypted webhook secrets (§4–§8, §11). **Phase 07:** SSRF guard, webhook signatures, execution isolation (§7–§9, §11). Phase 2 foundations: helmet, single-origin CORS, 1 MB body limit, error masking, log redaction, env validation, localhost-only infra ports. The rest is planned. Controls below are requirements; each implementing phase marks them ✅ with a pointer to the code and test that proves them.
 
 ## 1. Threat model summary
 
@@ -121,18 +121,20 @@ The frontend hides controls by role for UX only; it is never the enforcement poi
 ## 7. Input validation & API hardening
 
 - Zod `.strict()` schemas on every body/query/params; unknown keys rejected.
-- `helmet`, JSON body limit (1 MB; webhooks 5 MB raw), CORS restricted to `WEB_ORIGIN` with credentials.
+- `helmet`, JSON body limit (1 MB; workflow webhooks 1 MB raw), CORS restricted to `WEB_ORIGIN` with credentials.
 - ✅ Rate limiting (`express-rate-limit` + `rate-limit-redis`, shared across replicas, `draft-8` `RateLimit-*` headers, 429 `RATE_LIMITED` envelope). Phase 3 limits (`env.ts` `DEFAULT_RATE_LIMITS`):
 
-  | Limiter | Applies to                                                                          | Limit       |
-  | ------- | ----------------------------------------------------------------------------------- | ----------- |
-  | global  | every `/api/v1` request, per IP                                                     | 600 / min   |
-  | auth    | register, verify-email (+resend), forgot/reset password, per IP                     | 20 / 15 min |
-  | login   | login, per IP **and** email (one attacker cannot lock a victim out from everywhere) | 10 / 15 min |
-  | refresh | refresh, per IP                                                                     | 60 / min    |
-  | oauth   | OAuth start and callback, per IP                                                    | 30 / min    |
+  | Limiter   | Applies to                                                                          | Limit       |
+  | --------- | ----------------------------------------------------------------------------------- | ----------- |
+  | global    | every `/api/v1` request, per IP                                                     | 600 / min   |
+  | auth      | register, verify-email (+resend), forgot/reset password, per IP                     | 20 / 15 min |
+  | login     | login, per IP **and** email (one attacker cannot lock a victim out from everywhere) | 10 / 15 min |
+  | refresh   | refresh, per IP                                                                     | 60 / min    |
+  | oauth     | OAuth start and callback, per IP                                                    | 30 / min    |
+  | webhook   | workflow webhook calls, per endpoint (Phase 7)                                      | 300 / min   |
+  | execution | executions started by hand, per organization (Phase 7)                              | 120 / min   |
 
-  Later phases add webhooks (per `publicId`) and execution creation (per org). `TRUST_PROXY` must equal the number of proxies in front of the API, or client IPs are wrong (too high allows `X-Forwarded-For` spoofing).
+  `TRUST_PROXY` must equal the number of proxies in front of the API, or client IPs are wrong (too high allows `X-Forwarded-For` spoofing).
 
 - Mongo injection: schemas reject objects where strings are expected; never pass user objects straight into query filters.
 - ✅ Workflow definitions (Phase 5): strict schemas; limits on size, nodes, edges and nesting, checked iteratively before any recursive parser; `__proto__`/`constructor`/`prototype`, `$…` and NUL keys refused; templates are parsed as plain paths (no `eval`/`Function`). Full rules: `ARCHITECTURE.md` §6.
@@ -141,7 +143,10 @@ The frontend hides controls by role for UX only; it is never the enforcement poi
 ## 8. Execution & AI safety
 
 - **No shell, no arbitrary code** in any node or tool.
-- **SSRF guard** for HTTP nodes and external MCP URLs: `http/https` only, resolve DNS and block private/loopback/link-local/metadata ranges (incl. `169.254.169.254`), re-check after redirects (max 3), timeouts, max response size.
+- ✅ **SSRF guard** for HTTP nodes (`workers/execution-worker/src/nodes/network.ts`): `http/https` only; the address check happens inside the socket's own DNS lookup, so the address checked is the address connected to (no DNS rebinding); private, loopback, link-local, metadata, shared and reserved ranges are refused for IPv4, IPv6 and embedded IPv4; every redirect is checked again (max 3, GET/HEAD only, custom headers dropped when the origin changes); timeout and 1 MB response limit. External MCP URLs must use the same guard (Phase 9). In production add an egress network policy as a second layer.
+- ✅ **Tenant isolation in the engine:** every job carries `orgId` and every read and write of the worker filters by it; a job naming another organization does nothing. The worker's `/stats` covers all organizations and must stay internal.
+- ✅ **Data in execution records:** resolved inputs, responses and webhook payloads are stored unredacted and are readable by every member, including viewers. `Set-Cookie` of responses and credential headers of webhooks are dropped, and payloads are never logged. Secrets belong in integrations (Phase 10), not in workflow inputs.
+- ✅ **Values from outside are data:** templates found inside resolved values are not evaluated; header values with line breaks are refused.
 - Agents have no DB access; only allowlisted MCP tools assigned in the agent config.
 - Tools are classified `read` / `write` / `destructive`; `write`/`destructive` tools default to `requiresApproval: true`. Approval is enforced by the MCP server, not by the prompt.
 - Prompt-injection posture: tool results are treated as untrusted data; the model cannot escalate its own permissions; service JWT limits callable tools.
@@ -150,11 +155,11 @@ The frontend hides controls by role for UX only; it is never the enforcement poi
 
 ## 9. Webhooks
 
-| Source            | Verification                                                                                | Replay/dup protection                                |
-| ----------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| GitHub            | `X-Hub-Signature-256` HMAC-SHA256 (per-org webhook secret), timing-safe compare on raw body | `processed_events(github, X-GitHub-Delivery)` unique |
-| Razorpay          | `X-Razorpay-Signature` HMAC-SHA256 with `RAZORPAY_WEBHOOK_SECRET`                           | `processed_events(razorpay, event id)` unique        |
-| Workflow webhooks | `sha256=HMAC(secret, timestamp + "." + body)`, ±5 min timestamp                             | `processed_events(webhook:{publicId}, delivery id)`  |
+| Source               | Verification                                                                                                                                                                                                                            | Replay/dup protection                                                                                                    |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| GitHub               | `X-Hub-Signature-256` HMAC-SHA256 (per-org webhook secret), timing-safe compare on raw body                                                                                                                                             | `processed_events(github, X-GitHub-Delivery)` unique                                                                     |
+| Razorpay             | `X-Razorpay-Signature` HMAC-SHA256 with `RAZORPAY_WEBHOOK_SECRET`                                                                                                                                                                       | `processed_events(razorpay, event id)` unique                                                                            |
+| Workflow webhooks ✅ | `sha256=HMAC(secret, timestamp + "." + delivery id + "." + raw body)`, timing-safe, ±5 min. The delivery id is signed, otherwise a captured request could be replayed under a new id. Query string and other headers are **not** signed | Unique `executions.{orgId, idempotencyKey}` with key `webhook:{workflowId}:{delivery id}`; kept as long as the execution |
 
 ## 10. Payment security (Razorpay test mode only)
 
@@ -175,10 +180,13 @@ The frontend hides controls by role for UX only; it is never the enforcement poi
 
 ✅ Phase 5 adds `workflow.created`, `workflow.updated`, `workflow.owner_changed`, `workflow.published`, `workflow.activated`, `workflow.deactivated`, `workflow.deleted`, `webhook.created`, `webhook.secret_rotated`. Draft saves are not audited (the editor autosaves).
 
-Planned by later phases: approval decisions, integration connect/disconnect/rotate, MCP server register/remove, tool invocations (separate `tool_invocations`), payment verified/failed, coupon reserved/redeemed/released.
+✅ Phase 7 adds `execution.cancelled` and `approval.decided`. Who started an execution is stored on the execution itself.
+
+Planned by later phases: integration connect/disconnect/rotate, MCP server register/remove, tool invocations (separate `tool_invocations`), payment verified/failed, coupon reserved/redeemed/released.
 
 ## 12. Known gaps / to verify in later phases
 
+- No retention limit for executions and node runs yet, so personal data in payloads stays until deleted by hand.
 - Email deliverability in production (SMTP provider not chosen; Mailpit for dev).
 - Error tracking service (Phase 14 decision).
 - Formal penetration testing is out of scope; Phase 14 performs an internal audit only.

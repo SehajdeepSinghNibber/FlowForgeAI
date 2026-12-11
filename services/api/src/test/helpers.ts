@@ -35,6 +35,8 @@ export const TEST_CONFIG: AppConfig = {
     login: generous,
     refresh: generous,
     oauth: generous,
+    webhook: generous,
+    execution: generous,
   },
   oauth: {
     google: { clientId: 'google-client-id', clientSecret: 'google-client-secret' },

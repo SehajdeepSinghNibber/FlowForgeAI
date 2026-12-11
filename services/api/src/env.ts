@@ -88,11 +88,16 @@ export function configFromEnv(env: ApiEnv): AppConfig {
   };
 }
 
-/** Requests allowed per window, per client IP (login: per IP + email). */
+/**
+ * Requests allowed per window, per client IP (login: per IP + email; webhook: per endpoint;
+ * execution: started by hand, per organization).
+ */
 export const DEFAULT_RATE_LIMITS: NonNullable<AppConfig['rateLimits']> = {
   global: { limit: 600, windowMs: 60_000 },
   auth: { limit: 20, windowMs: 15 * 60_000 },
   login: { limit: 10, windowMs: 15 * 60_000 },
   refresh: { limit: 60, windowMs: 60_000 },
   oauth: { limit: 30, windowMs: 60_000 },
+  webhook: { limit: 300, windowMs: 60_000 },
+  execution: { limit: 120, windowMs: 60_000 },
 };

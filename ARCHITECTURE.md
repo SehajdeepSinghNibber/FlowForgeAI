@@ -1,7 +1,7 @@
 # FlowForge AI — Architecture
 
-> Status: **Phases 02–06 implemented:** monorepo, shared packages, API and execution-worker foundations, local MongoDB RS and Redis (§14, §14b); authentication, OAuth (Passport), sessions, organizations, workspaces, RBAC, tenant isolation and audit logs (§10); routed React SPA wired to the Phase 03 APIs; workflow definitions, validation, versioning and activation (§6); React Flow editor wired to workflow draft and lifecycle APIs. The execution engine and manual execution API, agents, integrations, billing, analytics and realtime remain planned. Each phase must record changes and deviations in `IMPLEMENTATION_LOG.md`.
-> Last updated: 2026-12-10
+> Status: **Phases 02–07 implemented:** monorepo, shared packages, API and worker foundations, local MongoDB RS and Redis (§14, §14b); authentication, OAuth, sessions, organizations, RBAC, tenant isolation, audit logs (§10); React SPA; workflow definitions, validation, versioning, activation (§6); React Flow editor; **execution engine with outbox, retries, crash recovery, cancellation, approvals, schedules and inbound webhooks (§5, §7)**. The web app does not use the execution API yet. Agents, integrations, billing, analytics and realtime remain planned. Each phase must record changes and deviations in `IMPLEMENTATION_LOG.md`.
+> Last updated: 2026-12-11
 
 ---
 
@@ -46,8 +46,8 @@ graph TB
 | Deployable       | Path                       | Responsibility                                                                                                                                                                                                                                                                  | Scales on              |
 | ---------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
 | Web              | `apps/web`                 | React SPA: landing, account and OAuth flows, organization selection/settings, profile, dashboard shell, and routed workflow/agent/integration/execution/usage surfaces. Uses shared schemas and API contracts; product-domain screens remain unavailable until their APIs ship. | Static (CDN / nginx)   |
-| API              | `services/api`             | REST API, auth/OAuth, tenancy/RBAC, workflows, agents, integrations (OAuth connect), webhooks ingestion, billing/Razorpay, analytics queries, Socket.IO gateway, schedule registration. Writes outbox events.                                                                   | CPU / RPS              |
-| Execution worker | `workers/execution-worker` | Outbox relay; workflow orchestration (`advance` jobs); non-AI node handlers (HTTP, condition, delay, approval, output); schedule fires; reconciler; dead-letter; notifications (Slack messages).                                                                                | Queue depth            |
+| API              | `services/api`             | REST API, auth/OAuth, tenancy/RBAC, workflows, agents, integrations (OAuth connect), webhooks ingestion, billing/Razorpay, analytics queries, Socket.IO gateway (planned). Writes outbox events; never talks to BullMQ.                                                         | CPU / RPS              |
+| Execution worker | `workers/execution-worker` | ✅ Outbox relay; workflow orchestration (`advance` jobs); non-AI node handlers (HTTP, condition, delay, approval, output); schedules; reconciler; dead letters. Later: notifications (Slack messages).                                                                          | Queue depth            |
 | AI worker        | `workers/ai-worker`        | AI agent nodes: LangGraph runtime, LangChain model calls, MCP client, token accounting, checkpointing.                                                                                                                                                                          | Queue depth (AI queue) |
 | MCP server       | `services/mcp-server`      | Official MCP SDK server(s): FlowForge internal tools, GitHub tools, Slack tools. Resolves and decrypts org credentials itself; enforces tool permissions; writes tool audit records.                                                                                            | CPU / RPS              |
 | MongoDB          | infra                      | Source of truth. Runs as a replica set (needed for transactions + change streams).                                                                                                                                                                                              | —                      |
@@ -55,10 +55,10 @@ graph TB
 
 ### Shared packages
 
-| Package                  | Path                   | Contents                                                                                                                                                                                                            | Used by                       |
-| ------------------------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
-| `@flowforge/shared`      | `packages/shared`      | Isomorphic: Zod schemas, TS types, workflow definition schema, API DTOs, event/job payload schemas, role/permission matrix, error codes, plan definitions. No Node-only deps.                                       | web, api, workers, mcp-server |
-| `@flowforge/server-core` | `packages/server-core` | Node-only: env loading/validation, pino logger, `AppError` + error middleware, Mongo/Redis connection helpers, Mongoose models, BullMQ queue factory, credential encryption (AES-256-GCM), health endpoints helper. | api, workers, mcp-server      |
+| Package                  | Path                   | Contents                                                                                                                                                                                                                                                                                         | Used by                       |
+| ------------------------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
+| `@flowforge/shared`      | `packages/shared`      | Isomorphic: Zod schemas, TS types, workflow definition schema, API DTOs, event/job payload schemas, role/permission matrix, error codes, plan definitions. No Node-only deps.                                                                                                                    | web, api, workers, mcp-server |
+| `@flowforge/server-core` | `packages/server-core` | Node-only: env loading/validation, pino logger, `AppError` + error middleware, Mongo/Redis connection helpers, Mongoose models, starting executions and writing outbox events (`startExecution`, `requestAdvance`, `writeOutbox`), credential encryption (AES-256-GCM), health endpoints helper. | api, workers, mcp-server      |
 
 Mongoose models live in `server-core` because the API, workers and MCP server read/write the same collections. **Ownership** (which deployable may write) is still enforced by convention and documented in `DATABASE_SCHEMA.md`.
 
@@ -82,33 +82,28 @@ Mongoose models live in `server-core` because the API, workers and MCP server re
 └─ *.md                          project documentation
 ```
 
-API module layout (only files that are needed): `routes.ts` (Express router + Zod validation + RBAC guards), `service.ts` (business logic), optional `*.test.ts`. Phase 3 modules: `modules/auth` (also `tokens.ts`, `sessions.ts`, `passwords.ts`, `oauth.ts`), `modules/orgs` (also `invitations.ts`), `modules/audit`. Phase 5: `modules/workflows` (also `validation.ts`, `schedule.ts`, `webhooks.ts`) and `modules/orgs/lookup.ts`, the tenancy questions other modules may ask; cross-cutting helpers in `lib/` and `middleware/`. No repository/controller/DTO layering beyond that.
+API module layout (only files that are needed): `routes.ts` (Express router + Zod validation + RBAC guards), `service.ts` (business logic), optional `*.test.ts`. Phase 3 modules: `modules/auth` (also `tokens.ts`, `sessions.ts`, `passwords.ts`, `oauth.ts`), `modules/orgs` (also `invitations.ts`), `modules/audit`. Phase 5: `modules/workflows` (also `validation.ts`, `schedule.ts`, `webhooks.ts`), and Phase 7: `modules/executions` and `modules/hooks` (inbound webhooks); `modules/orgs/lookup.ts`, the tenancy questions other modules may ask; cross-cutting helpers in `lib/` and `middleware/`. No repository/controller/DTO layering beyond that.
 
 ## 5. Communication patterns
 
-| From → To                | Mechanism                                                                                              | Guarantees                                                    |
-| ------------------------ | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------- |
-| Web → API                | REST JSON over HTTPS, `Authorization: Bearer <access JWT>`; refresh via httpOnly cookie                | Request/response                                              |
-| Web ↔ API                | Socket.IO (auth by access JWT in handshake)                                                            | Best-effort; client refetches state over REST on (re)connect  |
-| API → workers            | **Transactional outbox** (`outbox_events`) → relay → BullMQ                                            | At-least-once; deterministic job IDs make duplicates harmless |
-| Worker → worker          | Worker commits DB state + outbox event in one transaction; relay enqueues next job                     | At-least-once                                                 |
-| Workers → API (realtime) | Redis pub/sub channel `ff:exec-events`                                                                 | Best-effort (UI only)                                         |
-| AI worker → MCP server   | MCP Streamable HTTP, short-lived service JWT carrying `orgId`, `executionId`, `agentId`, allowed tools | Request/response, audited                                     |
-| External → API           | Signed webhooks (GitHub, Razorpay, generic)                                                            | Verified + deduplicated via `processed_events`                |
-| Services → Mongo/Redis   | Drivers                                                                                                | —                                                             |
+| From → To                | Mechanism                                                                                              | Guarantees                                                                                                       |
+| ------------------------ | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| Web → API                | REST JSON over HTTPS, `Authorization: Bearer <access JWT>`; refresh via httpOnly cookie                | Request/response                                                                                                 |
+| Web ↔ API                | Socket.IO (planned; auth by access JWT in handshake)                                                   | Best-effort; client refetches state over REST on (re)connect                                                     |
+| API → workers            | **Transactional outbox** (`outbox_events`) → relay → BullMQ                                            | At-least-once; deterministic job IDs make duplicates harmless                                                    |
+| Worker → worker          | Worker commits DB state + outbox event in one transaction; relay enqueues next job                     | At-least-once                                                                                                    |
+| Workers → API (realtime) | Redis pub/sub channel `ff:exec-events` (planned)                                                       | Best-effort (UI only)                                                                                            |
+| AI worker → MCP server   | MCP Streamable HTTP, short-lived service JWT carrying `orgId`, `executionId`, `agentId`, allowed tools | Request/response, audited                                                                                        |
+| External → API           | Signed webhooks (workflow ✅, GitHub, Razorpay)                                                        | Verified + deduplicated: workflow webhooks by the execution's idempotency key, the others via `processed_events` |
+| Services → Mongo/Redis   | Drivers                                                                                                | —                                                                                                                |
 
-### Why an outbox everywhere?
+### Why an outbox everywhere? (✅ Phase 7)
 
-A state change (execution created, node completed, approval granted) and the job that continues it must never diverge. Writing both in one Mongo transaction, then relaying, removes the "DB updated but job never enqueued" failure. The relay:
+A state change (execution created, node completed, approval granted) and the job that continues it must never diverge. Both are written in one MongoDB transaction; a relay in every worker process turns the rows into BullMQ jobs. The relay polls every 500 ms and is woken immediately by handlers in its own process. It claims rows with a lease, so several relays are safe and a crashed one is replaced. A crash between adding the job and marking the row publishes it again under the same job id, which BullMQ ignores; and the handlers are idempotent anyway. Details: `EVENT_CONTRACTS.md`.
 
-1. Watches `outbox_events` via a **change stream** (low latency) and on startup sweeps `status: pending` rows (catch-up).
-2. Claims a row atomically (`findOneAndUpdate` pending → publishing, with lease expiry) so multiple relay instances are safe.
-3. Enqueues with a deterministic BullMQ `jobId`, then marks `published`.
-4. A crash between enqueue and mark → re-enqueue on lease expiry → same `jobId` → BullMQ ignores the duplicate; and handlers are idempotent anyway.
+### Reconciler (recovery) (✅ Phase 7)
 
-### Reconciler (recovery)
-
-A repeatable job (every 60 s) finds executions in `running` whose last progress is older than a threshold and no live job exists, then re-derives ready nodes from persisted `node_runs` and writes outbox events. Because MongoDB holds the full execution state, any worker or Redis loss is recoverable.
+Every active execution has `nextCheckAt`: when somebody should look whether it is still moving. Each worker checks due executions every 30 s on a plain timer, because a queue job could not repair the loss of the queue. It asks whether the job a node run is waiting for still exists (in its queue, or as an unpublished outbox row) and publishes a new one only if not. It also enforces the time budget and expires approvals. Because MongoDB holds the full state, any worker and even all Redis data can be lost.
 
 ## 6. Workflow definition model (`schemaVersion: 1`, ✅ Phase 5)
 
@@ -147,17 +142,17 @@ interface WorkflowEdge {
 
 `NODE_CONTRACTS`, `nodeConfigSchemas` and `nodeOutputSchemas` (`nodes.ts`) are the single table behind this summary. Node **input** is the config with templates resolved; node **output** is stored on the node run.
 
-| Type               | Config                                                                                                           | Output                                              | Outgoing edges          |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- | ----------------------- |
-| `trigger.manual`   | `{}`                                                                                                             | `{firedAt, input}`                                  | unnamed                 |
-| `trigger.schedule` | `{cron (5 fields), timezone (IANA, default UTC)}`                                                                | `{firedAt, scheduledFor, timezone}`                 | unnamed                 |
-| `trigger.webhook`  | `{}` (URL and secret live in `webhook_triggers`)                                                                 | `{firedAt, deliveryId, headers, query, body}`       | unnamed                 |
-| `action.http`      | `{method, url*, headers*[], query*[], body* (none/json/text), integrationId?, failOnErrorStatus (default true)}` | `{status, headers, body}`                           | unnamed                 |
-| `ai.agent`         | `{agentId, prompt*}`                                                                                             | `{text, structured, usage}`                         | unnamed                 |
-| `logic.condition`  | `{match: all/any, rules*: [{left, op, right?}]}`                                                                 | `{result}`                                          | `true` / `false`        |
-| `logic.delay`      | `{durationMs}` (1 s to 30 d)                                                                                     | `{resumedAt}`                                       | unnamed                 |
-| `human.approval`   | `{title*, instructions*, expiresInMs (default 7 d)}`; expiry takes the `rejected` branch                         | `{decision, decidedBy, decidedAt, comment}`         | `approved` / `rejected` |
-| `output`           | `{value*}` (any JSON)                                                                                            | `{value}`; execution result is keyed by output node | none (ends the branch)  |
+| Type               | Config                                                                                                                                        | Output                                              | Outgoing edges          |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- | ----------------------- |
+| `trigger.manual`   | `{}`                                                                                                                                          | `{firedAt, input}`                                  | unnamed                 |
+| `trigger.schedule` | `{cron (5 fields), timezone (IANA, default UTC)}`                                                                                             | `{firedAt, scheduledFor, timezone}`                 | unnamed                 |
+| `trigger.webhook`  | `{}` (URL and secret live in `webhook_triggers`)                                                                                              | `{firedAt, deliveryId, headers, query, body}`       | unnamed                 |
+| `action.http`      | `{method, url*, headers*[], query*[], body* (none/json/text), integrationId?, failOnErrorStatus (default true), idempotent? (default false)}` | `{status, headers, body}`                           | unnamed                 |
+| `ai.agent`         | `{agentId, prompt*}`                                                                                                                          | `{text, structured, usage}`                         | unnamed                 |
+| `logic.condition`  | `{match: all/any, rules*: [{left, op, right?}]}`                                                                                              | `{result}`                                          | `true` / `false`        |
+| `logic.delay`      | `{durationMs}` (1 s to 30 d)                                                                                                                  | `{resumedAt}`                                       | unnamed                 |
+| `human.approval`   | `{title*, instructions*, expiresInMs (default 7 d)}`; expiry takes the `rejected` branch                                                      | `{decision, decidedBy, decidedAt, comment}`         | `approved` / `rejected` |
+| `output`           | `{value*}` (any JSON)                                                                                                                         | `{value}`; execution result is keyed by output node | none (ends the branch)  |
 
 `*` = may contain templates.
 
@@ -191,43 +186,77 @@ Loops are not supported at all in version 1. A future loop construct would be a 
 
 Within a `schemaVersion`, only optional fields with defaults may be added, and field rules are never tightened. Any other change increments `WORKFLOW_SCHEMA_VERSION` and adds a migration in `versioning.ts`. Old documents are upgraded in memory on read; stored snapshots are never rewritten. Documents newer than the running code are refused (`SCHEMA_VERSION_UNSUPPORTED`), which keeps rolling deploys safe.
 
-## 7. Execution lifecycle
+## 7. Execution lifecycle (✅ Phase 7)
 
-Statuses — execution: `queued → running → (waiting_approval ↔ running) → succeeded | failed | cancelled`, plus transient `cancelling`. Node run: `pending | running | completed | failed | skipped | waiting_approval | cancelled`.
+```mermaid
+stateDiagram-v2
+  [*] --> queued: start (blocked while at maxConcurrentExecutions)
+  queued --> running
+  running --> waiting_approval: only approvals left
+  waiting_approval --> running: decision or expiry
+  running --> succeeded
+  running --> failed: node failed or time budget used up
+  queued --> cancelling
+  running --> cancelling
+  waiting_approval --> cancelling
+  cancelling --> cancelled: no node running any more
+```
+
+Node run: `pending → running → completed | failed`, `running → pending` (retry, or handed over on shutdown), `pending → waiting_approval → completed`, plus `skipped` and `cancelled`.
 
 ```mermaid
 sequenceDiagram
-  participant U as User / Trigger
-  participant A as API
+  participant U as User / webhook / schedule
+  participant A as API (schedules: worker)
   participant M as MongoDB
   participant R as Outbox relay
   participant Q as BullMQ
-  participant EW as Execution worker
-  participant AW as AI worker
-  participant S as Socket.IO
-  U->>A: POST /workflows/:id/executions (Idempotency-Key)
-  A->>A: authz + quota check
-  A->>M: txn: insert execution (pinned versionId) + outbox(execution.start)
-  A-->>U: 202 {executionId}
-  R->>M: claim outbox row
-  R->>Q: add workflow-orchestration "advance" (jobId exec:advance:seq)
-  Q->>EW: advance job
-  EW->>M: compute ready nodes from node_runs
-  EW->>M: txn: insert node_runs(pending) + outbox(node.dispatch)
-  R->>Q: node-executions / ai-node-executions (jobId exec:node:attempt)
-  Q->>AW: AI node job
-  AW->>M: checkpoint + result + tokens, txn outbox(execution.advance)
-  AW-->>S: pub/sub node status
-  Q->>EW: advance ... until terminal
-  EW->>M: execution succeeded/failed
-  EW-->>S: pub/sub execution status
+  participant W as Execution worker
+  U->>A: start (idempotency key)
+  A->>M: txn: execution (pinned version) + outbox execution.advance
+  A-->>U: 202 {executionId, created}
+  R->>M: claim row
+  R->>Q: add advance job
+  Q->>W: advance
+  W->>M: txn: node_runs(pending) + outbox node.dispatch
+  R->>Q: add run-node job
+  Q->>W: run-node
+  W->>M: claim: running + lease token
+  W->>W: HTTP request, condition, ...
+  W->>M: txn (only with lease token): result + outbox execution.advance
+  Note over Q,W: repeats until nothing is left
+  W->>M: txn: execution succeeded / failed / cancelled
 ```
 
-Retry semantics: BullMQ retries with exponential backoff up to the node's `maxAttempts`; each attempt increments `node_runs.attempt`. Before running, the handler checks the node run — if already `completed`, it returns the stored output (idempotent replay). External side-effects carry an idempotency key `"{executionId}:{nodeId}"` (HTTP `Idempotency-Key` header; MCP tool audit record checked before re-invocation). After final failure → node `failed`, execution `failed`, job copied to `dead-letter` queue.
+### How duplicates are made harmless
 
-Cancellation: API sets `cancelling` + outbox event; workers check status before each node and pass an `AbortSignal` into HTTP/LLM calls; delayed jobs are removed; pending nodes → `cancelled`; execution → `cancelled`.
+| Risk                                     | Protection                                                                                                                                   |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Same start request twice                 | Unique `{orgId, idempotencyKey}`; the second call returns the first execution. The same key with a different request is refused (`409`)      |
+| Same `advance` job twice or in parallel  | The transaction always writes the execution, so parallel handlers conflict; node runs are unique per `{executionId, nodeId}`                 |
+| Same `run-node` job twice or in parallel | Atomic claim with a lease; a settled node or an old attempt is a no-op                                                                       |
+| A worker believed dead comes back        | Every write requires its lease token (fencing)                                                                                               |
+| A request to a third party is repeated   | `Idempotency-Key: {executionId}:{nodeId}` on every request, and no repetition when an unsafe request may already have been processed (below) |
 
-Human approval: approval node (or a tool requiring approval) → node `waiting_approval`, `approvals` row created, execution `waiting_approval`. API `POST /approvals/:id/decision` (developer/admin) → txn update + outbox `execution.resume`. LangGraph resumes from its MongoDB checkpoint via `interrupt`/`Command({ resume })`.
+**What cannot be guaranteed:** exactly-once effects in someone else's system. A worker can die after the request left and before the answer was stored. For GET, HEAD, PUT, DELETE, and for POST/PATCH nodes marked `idempotent: true` (the target honours `Idempotency-Key`), the engine repeats the request. For other POST/PATCH it does not: the node fails with `OUTCOME_UNKNOWN` and a person decides. At-most-once is chosen over at-least-once there because a duplicate payment or message is worse than a visible failure.
+
+### Retries
+
+A node's `retry` policy (else the workflow's default) sets attempts and backoff; which failures are retried at all is listed in `EVENT_CONTRACTS.md`. A waiting retry occupies no worker. Earlier failures are kept in `failedAttempts`. After the last attempt the node and the execution fail and a dead letter is published. `POST /executions/:id/retry` creates a **new** execution of the same version, by default with the results of completed nodes; the failed one stays unchanged.
+
+### Failure, cancellation and timeout
+
+- **A node fails for good:** nothing new is started, waiting nodes and approvals are cancelled, nodes already running finish and record their result, then the execution is `failed`.
+- **Cancellation:** as above, but running nodes are aborted (noticed within about 2 s). An aborted request may still have been processed by its target; for an unsafe one the cancelled node carries the error `OUTCOME_UNKNOWN`.
+- **Timeout:** `settings.timeoutMs` limits time spent working; delays, retry backoffs and approvals do not count while nothing else runs. Running nodes are aborted, error `EXECUTION_TIMEOUT`. A node stopped at the deadline ends the execution even if the clock of the worker that advances it is behind. Each attempt is also limited by the node's own timeout (`NODE_TIMEOUT`).
+
+### Approval
+
+An approval node creates an `approvals` row. The first decision counts, made by a developer or admin; after `expiresInMs` the `rejected` branch is taken with `decision: 'expired'`. Approvals requested by AI tools follow in Phase 8.
+
+### Shutdown
+
+On SIGTERM a worker stops taking jobs and lets running nodes finish for `WORKER_SHUTDOWN_GRACE_MS` (45 s). After that it aborts them: repeatable ones and those whose request was not sent yet return to `pending` for another worker at once, the rest fail with `OUTCOME_UNKNOWN`.
 
 ## 8. AI architecture (Phase 8)
 
@@ -298,7 +327,7 @@ graph LR
 
 **Data written in Phase 3:** `users`, `auth_identities`, `sessions`, `email_tokens`, `organizations`, `workspaces`, `memberships`, `invitations`, `audit_logs` (see `DATABASE_SCHEMA.md`). Multi-document operations (org creation, OAuth sign-up, invitation acceptance, role change, member removal, workspace deletion) run in MongoDB transactions.
 
-**Email:** `lib/mailer.ts` sends plain-text mail over SMTP (Mailpit locally). Delivery failures are logged and never surfaced to clients. Sending happens in the request process for now; Phase 7 can move it to the `notifications` queue.
+**Email:** `lib/mailer.ts` sends plain-text mail over SMTP (Mailpit locally). Delivery failures are logged and never surfaced to clients. Sending happens in the request process for now; it can move to the `notifications` queue when that exists (Phase 10).
 
 ## 11. Payment and coupon flow (Phase 11)
 
@@ -322,7 +351,7 @@ sequenceDiagram
   A->>M: idempotent same transition / release reservation on failure
 ```
 
-## 12. Realtime
+## 12. Realtime (planned; nothing is published yet)
 
 Workers publish `{orgId, executionId, type, payload}` to Redis channel `ff:exec-events`. Each API instance subscribes and emits to Socket.IO room `execution:{executionId}` / `org:{orgId}`. Joining a room is authorized server-side (membership + org match). Because pub/sub is lossy, the UI always loads authoritative state from REST and treats socket events as deltas.
 
@@ -385,3 +414,9 @@ MongoDB, Redis and the MCP server are ClusterIP-only (never exposed through ingr
 | Schema version + in-memory migrations, pinned by a committed JSON Schema (Phase 5)       | Rewrite stored versions on change                             | Snapshots stay immutable; accidental format changes fail a test                                                                                         |
 | `cron-parser` in the API (Phase 5)                                                       | Hand-written cron parsing                                     | BullMQ 6 uses the same version (5.10.7), so validation and the future scheduler agree                                                                   |
 | Credential key ring + record-bound AES-256-GCM in `server-core/credentials.ts` (Phase 5) | Store a hash of webhook secrets                               | HMAC verification needs the original secret; Phase 10 reuses it for integration tokens                                                                  |
+| Outbox relay by polling + in-process wake-up (Phase 7)                                   | Change stream + sweep (planned before)                        | The sweep is needed anyway; no resume tokens, one code path. Costs up to 500 ms when the writer is another process                                      |
+| Node retries scheduled in MongoDB (Phase 7)                                              | BullMQ `attempts`/`backoff`                                   | Attempts survive the loss of Redis and are visible in the API; BullMQ attempts remain for infrastructure errors                                         |
+| Leases with fencing tokens in MongoDB (Phase 7)                                          | Trusting BullMQ's job lock; Redis locks                       | A paused worker can outlive any Redis lock; the check must be in the database the result is written to                                                  |
+| Ambiguous POST/PATCH not repeated by default, opt-in `idempotent` (Phase 7)              | Retry everything; retry nothing                               | No duplicated side effects without giving up retries for targets that support idempotency keys                                                          |
+| Reconciler on an in-process timer (Phase 7)                                              | Repeatable BullMQ job (planned before)                        | It must work when Redis has lost its data                                                                                                               |
+| Node inputs and outputs stored as JSON text (Phase 7)                                    | BSON documents                                                | Responses may contain `$` or dotted keys and must come back unchanged; they are never queried                                                           |

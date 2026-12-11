@@ -18,7 +18,10 @@ export interface AppConfig {
   secureCookies: boolean;
   trustProxy: number;
   /** null disables rate limiting (only for local experiments; never in production). */
-  rateLimits: Record<'global' | 'auth' | 'login' | 'refresh' | 'oauth', RateLimitRule> | null;
+  rateLimits: Record<
+    'global' | 'auth' | 'login' | 'refresh' | 'oauth' | 'webhook' | 'execution',
+    RateLimitRule
+  > | null;
   /** Only configured providers are enabled; others answer `oauth_provider_unavailable`. */
   oauth: Partial<Record<OAuthProvider, { clientId: string; clientSecret: string }>>;
 }

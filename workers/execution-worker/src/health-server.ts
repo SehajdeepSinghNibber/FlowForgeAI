@@ -9,6 +9,8 @@ import { runReadinessChecks, type ReadinessCheck } from '@flowforge/server-core'
 export function createHealthServer(
   service: string,
   checks: Record<string, ReadinessCheck>,
+  /** Served at `/stats` for monitoring. */
+  stats?: () => Promise<unknown>,
 ): Server {
   return createServer((req, res) => {
     const send = (status: number, body: unknown) => {
@@ -29,6 +31,13 @@ export function createHealthServer(
     if (path === '/readyz') {
       void runReadinessChecks(service, checks).then((result) =>
         send(result.status === 'ready' ? 200 : 503, result),
+      );
+      return;
+    }
+    if (path === '/stats' && stats) {
+      stats().then(
+        (body) => send(200, body),
+        () => send(503, { status: 'unavailable' }),
       );
       return;
     }

@@ -33,8 +33,8 @@ MongoDB must run as a single-node replica set locally (`--replSet rs0` + init sc
 - ConfigMap for non-secret config, Secret for credentials.
 - Probes: liveness `/healthz`, readiness `/readyz`.
 - Resource requests/limits on all pods.
-- HPA: api on CPU; execution-worker and ai-worker on CPU by default; optional KEDA Redis-list scaler on BullMQ wait lists (`bull:<queue>:wait`) for queue-depth scaling.
-- RollingUpdate with `maxUnavailable: 0`; `terminationGracePeriodSeconds` ≥ worker job grace (60 s for execution, 300 s for AI); `preStop` delay so readiness drops first.
+- HPA: api on CPU; execution-worker and ai-worker on CPU by default; optional KEDA Redis-list scaler on BullMQ wait lists (`ff:<queue>:prioritized`, since jobs have priorities) for queue-depth scaling.
+- RollingUpdate with `maxUnavailable: 0`; `terminationGracePeriodSeconds` ≥ worker job grace (at least 60 s for execution, 300 s for AI); `preStop` delay so readiness drops first.
 - Execution state is in MongoDB, so restarting workers never loses persisted state; stalled jobs are re-delivered and the reconciler re-drives executions.
 
 ## 3a. Local infrastructure (✅ Phase 2)
@@ -60,7 +60,10 @@ Every deployable validates its own subset at startup with Zod (✅ = validated b
 | --------------------------------------------------------------------------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `NODE_ENV` ✅                                                                     | all                          | `development` \| `test` \| `production`                                                                                                                                                |
 | `PORT` ✅                                                                         | api; web dev proxy target    | API HTTP port, default 4000                                                                                                                                                            |
-| `EXECUTION_WORKER_HEALTH_PORT` ✅                                                 | execution-worker             | probe port, default 9101                                                                                                                                                               |
+| `EXECUTION_WORKER_HEALTH_PORT` ✅                                                 | execution-worker             | port of `/healthz`, `/readyz`, `/stats`; default 9101; keep it internal                                                                                                                |
+| `QUEUE_PREFIX` ✅                                                                 | execution-worker             | prefix of queue keys in Redis, default `ff`. Workers that share a MongoDB database must share it; **environments that share a Redis must not**                                         |
+| `ORCHESTRATION_CONCURRENCY`, `NODE_CONCURRENCY` ✅                                | execution-worker             | jobs at once per process, default 20 and 50                                                                                                                                            |
+| `WORKER_SHUTDOWN_GRACE_MS` ✅                                                     | execution-worker             | time for running nodes on SIGTERM, default 45000; the orchestrator's grace period must be at least 15 s longer                                                                         |
 | `LOG_LEVEL`                                                                       | all                          | pino level                                                                                                                                                                             |
 | `MONGODB_URI` ✅                                                                  | api, workers, mcp            | must reach a replica set (local: `directConnection=true` to the RS on 27018; Atlas `mongodb+srv` is also a replica set)                                                                |
 | `REDIS_URL`                                                                       | api, workers                 |                                                                                                                                                                                        |
@@ -85,7 +88,7 @@ Every deployable validates its own subset at startup with Zod (✅ = validated b
 | `RAZORPAY_WEBHOOK_SECRET`                                                         | api                          |                                                                                                                                                                                        |
 | `MCP_SERVER_URL`                                                                  | ai-worker                    | internal URL of mcp-server                                                                                                                                                             |
 | `OTEL_EXPORTER_OTLP_ENDPOINT`                                                     | all                          | Phase 14                                                                                                                                                                               |
-| `WORKER_CONCURRENCY_*`                                                            | workers                      | per-queue overrides                                                                                                                                                                    |
+| `AI_NODE_CONCURRENCY`                                                             | ai-worker                    | Phase 8                                                                                                                                                                                |
 
 ## 5. External provider setup (filled in when implemented)
 
@@ -102,8 +105,9 @@ GitHub Actions: install → lint → typecheck → unit tests → integration te
 
 ## 7. Deployment status log
 
-| Date       | Target                               | Result                                                                                              |
-| ---------- | ------------------------------------ | --------------------------------------------------------------------------------------------------- |
-| 2026-12-10 | —                                    | Nothing deployed (Phase 01 planning only)                                                           |
-| 2026-12-10 | local Docker (`compose.dev.yml`)     | mongo + redis healthy; replica set initiated; transactions verified by integration test             |
-| 2026-12-10 | local Docker + API on host (Phase 3) | mailpit healthy; API delivered a real verification email over SMTP to Mailpit during the manual run |
+| Date       | Target                                                     | Result                                                                                              |
+| ---------- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| 2026-12-10 | —                                                          | Nothing deployed (Phase 01 planning only)                                                           |
+| 2026-12-10 | local Docker (`compose.dev.yml`)                           | mongo + redis healthy; replica set initiated; transactions verified by integration test             |
+| 2026-12-10 | local Docker + API on host (Phase 3)                       | mailpit healthy; API delivered a real verification email over SMTP to Mailpit during the manual run |
+| 2026-12-11 | local Docker, compiled API and 2 workers on host (Phase 7) | manual, webhook and scheduled executions completed; nothing deployed                                |

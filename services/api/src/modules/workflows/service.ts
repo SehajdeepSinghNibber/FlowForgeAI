@@ -24,10 +24,11 @@ import {
   WebhookTriggerModel,
   WorkflowModel,
   WorkflowVersionModel,
+  writeOutbox,
   type Workflow,
   type WorkflowVersion,
 } from '@flowforge/server-core';
-import { sha256 } from '../../lib/crypto.js';
+import { randomToken, sha256 } from '../../lib/crypto.js';
 import { recordAudit, type AuditContext } from '../audit/service.js';
 import { findMemberRole, lockWorkspace } from '../orgs/lookup.js';
 import { nextRun } from './schedule.js';
@@ -253,6 +254,7 @@ export async function deleteWorkflow(orgId: string, id: string, ctx: AuditContex
       { session },
     );
     if (!deleted) throw notFound();
+    if (deleted.isActive) await announceScheduleChange(deleted, session);
     await WebhookTriggerModel.deleteOne({ orgId: oid(orgId), workflowId: oid(id) }, { session });
     await recordAudit(
       ctx,
@@ -409,6 +411,24 @@ export async function getVersion(
 
 // ---------- Activation ----------
 
+/**
+ * Tells the execution worker to make its schedule match the workflow. Sent on every change of the
+ * active version, with or without a schedule, because the previous version may have had one.
+ */
+async function announceScheduleChange(
+  workflow: { _id: Types.ObjectId; orgId: Types.ObjectId },
+  session: ClientSession,
+): Promise<void> {
+  const workflowId = workflow._id.toString();
+  await writeOutbox(session, [
+    {
+      type: 'workflow.schedule_changed',
+      payload: { v: 1, orgId: workflow.orgId.toString(), workflowId },
+      jobId: `schedule-sync-${workflowId}-${randomToken(9)}`,
+    },
+  ]);
+}
+
 const INACTIVE = {
   isActive: false,
   activeVersionId: null,
@@ -426,9 +446,6 @@ function triggerOf(definition: WorkflowDefinition) {
 /**
  * Makes a published version the one triggers run (or switches to it). Validates again, because an
  * agent or integration may have been removed since publishing.
- *
- * Phase 7: write the `workflow.activated` / `workflow.deactivated` outbox event in these
- * transactions, and register schedules of workflows activated before the engine existed.
  */
 export async function activateWorkflow(
   orgId: string,
@@ -483,6 +500,7 @@ export async function activateWorkflow(
       },
       session,
     );
+    await announceScheduleChange(updated!, session);
     return toDto(updated!);
   });
 }
@@ -535,6 +553,7 @@ export async function deactivateWorkflow(
       },
       session,
     );
+    await announceScheduleChange(updated!, session);
     return toDto(updated!);
   });
 }

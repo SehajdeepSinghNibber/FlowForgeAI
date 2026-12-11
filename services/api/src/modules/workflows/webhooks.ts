@@ -10,8 +10,7 @@ import {
 import { randomToken } from '../../lib/crypto.js';
 import { recordAudit, type AuditContext } from '../audit/service.js';
 
-// Configuration of inbound webhook triggers. Receiving deliveries (`/hooks/workflows/:publicId`)
-// arrives with the execution engine in Phase 7.
+// Configuration of inbound webhook triggers. Deliveries are received by `modules/hooks/routes.ts`.
 
 export interface WebhookDeps {
   cipher: CredentialCipher;

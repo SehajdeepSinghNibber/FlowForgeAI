@@ -173,6 +173,11 @@ const httpConfigSchema = z
     integrationId: objectIdSchema.optional(),
     /** When false, a 4xx/5xx response completes the node so a condition can branch on `status`. */
     failOnErrorStatus: z.boolean().default(true),
+    /**
+     * Declares that the target ignores repeats of the same `Idempotency-Key`, so a POST or PATCH
+     * whose outcome is unknown (timeout, lost connection, worker crash) may be sent again.
+     */
+    idempotent: z.boolean().default(false),
   })
   .refine((c) => c.body.type === 'none' || (c.method !== 'GET' && c.method !== 'HEAD'), {
     path: ['body'],

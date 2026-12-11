@@ -3,6 +3,7 @@ import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AuditLogModel, SessionModel, UserModel } from '@flowforge/server-core';
 import {
+  TEST_CONFIG,
   buildApp,
   createUser,
   refreshCookieFrom,
@@ -310,6 +311,7 @@ describe('rate limiting', () => {
       redis: infra.redis,
       config: {
         rateLimits: {
+          ...TEST_CONFIG.rateLimits!,
           global: { limit: 1000, windowMs: 60_000 },
           auth: { limit: 1000, windowMs: 60_000 },
           login: { limit: 3, windowMs: 60_000 },

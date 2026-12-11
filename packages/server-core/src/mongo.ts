@@ -12,6 +12,9 @@ export async function connectMongo(uri: string, logger: Logger): Promise<void> {
   connection.on('reconnected', () => logger.info('mongodb reconnected'));
   connection.on('error', (err: unknown) => logger.error({ err }, 'mongodb connection error'));
   await mongoose.connect(uri, { serverSelectionTimeoutMS: 5000 });
+  // Unique indexes carry correctness guarantees (idempotency keys, one run per node), so do not
+  // start without them.
+  await Promise.all(Object.values(mongoose.models).map((m) => m.init()));
   logger.info({ db: connection.name }, 'mongodb connected');
 }
 

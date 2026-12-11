@@ -1,11 +1,15 @@
-import type { RequestHandler } from 'express';
+import type { Request, RequestHandler } from 'express';
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { RedisStore, type RedisReply } from 'rate-limit-redis';
 import { AppError, type Redis } from '@flowforge/server-core';
 import type { RateLimitRule } from '../config.js';
 
 export interface RateLimiterFactory {
-  (name: string, rule: RateLimitRule, key?: (ip: string, body: unknown) => string): RequestHandler;
+  (
+    name: string,
+    rule: RateLimitRule,
+    key?: (ip: string, body: unknown, req: Request) => string,
+  ): RequestHandler;
 }
 
 /**
@@ -24,7 +28,7 @@ export function createRateLimiterFactory(
       legacyHeaders: false,
       keyGenerator: (req) => {
         const ip = ipKeyGenerator(req.ip ?? 'unknown');
-        return key ? key(ip, req.body) : ip;
+        return key ? key(ip, req.body, req) : ip;
       },
       handler: (_req, _res, next) =>
         next(new AppError('RATE_LIMITED', 'Too many requests, please try again later')),

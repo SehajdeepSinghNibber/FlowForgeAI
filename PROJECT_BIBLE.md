@@ -2,8 +2,8 @@
 
 > Single source of truth for FlowForge AI. Every Claude Code / Codex session must read this file, `ARCHITECTURE.md`, `IMPLEMENTATION_LOG.md` and `FILE_MAP.md` before changing anything.
 >
-> Status: **Phase 06 workflow builder implemented** (React Flow editor connected to workflow drafts, validation, publishing and activation APIs). The workflow execution engine and manual execution API are not implemented yet. Agent, execution-history, integration, billing and analytics APIs remain planned for their later phases.
-> Last updated: 2026-12-10
+> Status: **Phase 07 execution engine implemented** (outbox, BullMQ workers, retries, recovery, cancellation, approvals, schedules, webhooks). The web app does not use the execution API yet. Agent, integration, billing and analytics APIs remain planned for their later phases.
+> Last updated: 2026-12-11
 
 ---
 
@@ -265,7 +265,7 @@ Billing model: one Razorpay _order_ per 30-day period (not the Razorpay Subscrip
 | 04  | Frontend foundation & dashboard shell     | Codex               | 03         | ✅ Responsive routed SaaS UI wired to real authentication, profile and organization APIs                                              |
 | 05  | Workflow domain & graph model             | Claude Code         | 03         | ✅ Workflow CRUD, JSON schema, validation, versions, activation                                                                       |
 | 06  | Visual workflow builder                   | Codex               | 04, 05     | ✅ Responsive React Flow editor connected to workflow APIs; node configuration, draft persistence, validation, publish and activation |
-| 07  | Redis/BullMQ distributed execution engine | Claude Code         | 05         | Queues, workers, outbox, retries, recovery                                                                                            |
+| 07  | Redis/BullMQ distributed execution engine | Claude Code         | 05         | ✅ Queues, workers, outbox, retries, recovery, executions API, webhooks, schedules                                                    |
 | 08  | Agent Studio, LangChain, LangGraph        | Claude Code         | 07         | Agents, AI node runtime, PR-review example                                                                                            |
 | 09  | MCP server & integration hub              | Claude Code         | 08         | MCP client/servers, tool auth/audit                                                                                                   |
 | 10  | OAuth integrations & external APIs        | Claude Code         | 03, 09     | GitHub/Slack/Google connections, GitHub webhooks                                                                                      |

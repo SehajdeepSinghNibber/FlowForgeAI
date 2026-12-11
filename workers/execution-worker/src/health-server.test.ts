@@ -39,6 +39,16 @@ describe('worker health server', () => {
     expect(readinessResponseSchema.parse(await res.json()).checks.redis?.status).toBe('down');
   });
 
+  it('serves statistics only when provided', async () => {
+    const base = await start({});
+    expect((await fetch(`${base}/stats`)).status).toBe(404);
+    await new Promise<void>((resolve) => server!.close(() => resolve()));
+    server = createHealthServer('execution-worker', {}, async () => ({ queues: {} }));
+    await new Promise<void>((resolve) => server!.listen(0, resolve));
+    const { port } = server.address() as AddressInfo;
+    expect(await (await fetch(`http://127.0.0.1:${port}/stats`)).json()).toEqual({ queues: {} });
+  });
+
   it('rejects unknown paths and non-GET methods', async () => {
     const base = await start({});
     expect((await fetch(`${base}/nope`)).status).toBe(404);

@@ -1,6 +1,6 @@
 # FlowForge AI — Database Schema
 
-> Status: identity and tenancy (§1, §2) and `audit_logs` (§9) from Phase 03 and workflows (§3) from Phase 05 exist as Mongoose models. All other collections are planned. The phase that implements a collection must update this file to match the real Mongoose model.
+> Status: identity and tenancy (§1, §2) and `audit_logs` (§9) from Phase 03, workflows (§3) from Phase 05, executions (§5) and the outbox (§6) from Phase 07 exist as Mongoose models. Collections marked _planned_ and all of §4, §7, §8 do not exist yet. The phase that implements a collection must update this file to match the real Mongoose model.
 > Database: MongoDB (replica set `rs0`), accessed via Mongoose. Models live in `packages/server-core`.
 
 ## Conventions
@@ -100,21 +100,22 @@ Indexes: `{tokenHash: 1}` unique; `{orgId: 1, email: 1}`; TTL `{expiresAt: 1}`. 
 
 ### `workflows`
 
-| Field                | Type                                 | Notes                                                                         |
-| -------------------- | ------------------------------------ | ----------------------------------------------------------------------------- |
-| orgId, workspaceId   | ObjectId                             |                                                                               |
-| name, description    | string                               |                                                                               |
-| draft                | Mixed (`WorkflowDraft`)              | see ARCHITECTURE §6; never executed                                           |
-| revision             | number                               | +1 on every draft save; optimistic concurrency                                |
-| publishedRevision    | number \| null                       | draft revision of the latest version; `≠ revision` means unpublished changes  |
-| latestVersion        | number                               | 0 until the first publish                                                     |
-| isActive             | boolean                              | set and cleared together with the next three                                  |
-| activeVersionId      | ObjectId \| null → workflow_versions |                                                                               |
-| activeVersion        | number \| null                       |                                                                               |
-| activeTrigger        | `{type, cron, timezone}` \| null     | schedule metadata copied from the active version; `nextRunAt` is never stored |
-| ownerId              | ObjectId → users                     | transferable; independent of `createdBy`                                      |
-| createdBy, updatedBy | ObjectId                             |                                                                               |
-| deletedAt            | Date \| null                         | soft delete; versions stay                                                    |
+| Field                | Type                                 | Notes                                                                                                    |
+| -------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| orgId, workspaceId   | ObjectId                             |                                                                                                          |
+| name, description    | string                               |                                                                                                          |
+| draft                | Mixed (`WorkflowDraft`)              | see ARCHITECTURE §6; never executed                                                                      |
+| revision             | number                               | +1 on every draft save; optimistic concurrency                                                           |
+| publishedRevision    | number \| null                       | draft revision of the latest version; `≠ revision` means unpublished changes                             |
+| latestVersion        | number                               | 0 until the first publish                                                                                |
+| isActive             | boolean                              | set and cleared together with the next three                                                             |
+| activeVersionId      | ObjectId \| null → workflow_versions |                                                                                                          |
+| activeVersion        | number \| null                       |                                                                                                          |
+| activeTrigger        | `{type, cron, timezone}` \| null     | schedule metadata copied from the active version; `nextRunAt` is never stored                            |
+| ownerId              | ObjectId → users                     | transferable; independent of `createdBy`                                                                 |
+| createdBy, updatedBy | ObjectId                             |                                                                                                          |
+| slotVersion          | number                               | written whenever an execution takes a slot, so that concurrent ones conflict (`maxConcurrentExecutions`) |
+| deletedAt            | Date \| null                         | soft delete; versions stay                                                                               |
 
 Indexes: `{orgId: 1, _id: -1}`; `{orgId: 1, workspaceId: 1, _id: -1}` (cursor pagination by `_id`); `{orgId: 1, isActive: 1}`.
 
@@ -131,7 +132,7 @@ Indexes: `{publicId: 1}` unique; `{workflowId: 1}` unique. Deleted together with
 
 Invariants, each protected by a write conflict inside a transaction: active workflows ≤ plan limit (`organizations.activationVersion`), no workflow in a deleted workspace (creation writes the workspace), one version per published content (publishing writes the workflow).
 
-The live BullMQ job scheduler id will be `schedule:{workflowId}` (see EVENT_CONTRACTS).
+The live BullMQ job scheduler id is `schedule-{workflowId}` (see EVENT_CONTRACTS).
 
 ## 4. Agents (owner: API `agents` module)
 
@@ -144,53 +145,78 @@ Indexes: `{orgId: 1, workspaceId: 1, name: 1}` unique (partial: not deleted).
 
 Managed by `@langchain/langgraph-checkpoint-mongodb` (owner: AI worker). `thread_id = "{executionId}:{nodeId}"`. Schema defined by the library; a TTL/cleanup job removes checkpoints of terminal executions older than 30 days.
 
-## 5. Executions (owner: workers; API creates the initial record and handles cancel/approval transitions)
+## 5. Executions ✅ Phase 7
+
+Writers: the API creates executions, requests cancellation and records approval decisions; the execution worker does everything else. Both use the same functions (`server-core/src/executions.ts`) inside transactions. Final executions are never changed again. There is no retention limit yet.
 
 ### `executions`
 
-| Field                              | Type                                                                          | Notes                                                         |
-| ---------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| orgId, workspaceId, workflowId     | ObjectId                                                                      |                                                               |
-| workflowVersionId, workflowVersion | ObjectId, number                                                              | pinned at creation                                            |
-| trigger                            | `{type: manual\|schedule\|webhook, actorUserId?, payload}`                    | payload size-limited                                          |
-| idempotencyKey                     | string                                                                        | client header / `schedule:{wf}:{ts}` / `webhook:{deliveryId}` |
-| status                             | `queued\|running\|waiting_approval\|cancelling\|cancelled\|succeeded\|failed` |                                                               |
-| priority                           | number                                                                        |                                                               |
-| error                              | `{code, message, nodeId?}`?                                                   |                                                               |
-| tokenUsage                         | `{input, output, total}`                                                      |                                                               |
-| advanceSeq                         | number                                                                        | monotonic, used in deterministic job ids                      |
-| lastProgressAt                     | Date                                                                          | reconciler uses this                                          |
-| startedAt, finishedAt              | Date?                                                                         |                                                               |
-| durationMs                         | number?                                                                       |                                                               |
+| Field                              | Type                                                                          | Notes                                                                |
+| ---------------------------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| orgId, workspaceId, workflowId     | ObjectId                                                                      |                                                                      |
+| workflowVersionId, workflowVersion | ObjectId, number                                                              | pinned at creation                                                   |
+| trigger                            | `{type, actorUserId, payloadJson}`                                            | type as in the definition (`trigger.manual` …); payload as JSON text |
+| idempotencyKey                     | string                                                                        | prefixed by source: `manual:`, `retry:`, `schedule:`, `webhook:`     |
+| requestHash                        | string                                                                        | detects a key reused for a different request                         |
+| retryOf                            | ObjectId \| null → executions                                                 |                                                                      |
+| priority, traceId                  | number, string                                                                | copied to every job                                                  |
+| status                             | `queued\|running\|waiting_approval\|cancelling\|succeeded\|failed\|cancelled` |                                                                      |
+| error                              | `{code, message, nodeId}` \| null                                             | codes: `EXECUTION_ERROR_CODES` in `shared/src/executions.ts`         |
+| abortRequested                     | boolean                                                                       | running nodes must stop (cancellation, timeout)                      |
+| cancelledBy                        | ObjectId \| null                                                              |                                                                      |
+| revision                           | number                                                                        | +1 in every transaction that changes the execution                   |
+| advanceSeq, advanceJobId           | number, string \| null                                                        | job id of the latest `advance` request                               |
+| blocked                            | boolean                                                                       | queued because of `maxConcurrentExecutions`                          |
+| nextCheckAt                        | Date \| null                                                                  | when the reconciler looks at it; null when finished                  |
+| recoveries                         | number                                                                        | reconciler interventions without progress                            |
+| activeMs, activeSince, deadlineAt  | number, Date \| null                                                          | time budget, excluding waiting                                       |
+| startedAt, finishedAt, durationMs  | Date \| null, number \| null                                                  |                                                                      |
 
-Indexes: `{orgId: 1, idempotencyKey: 1}` unique; `{orgId: 1, createdAt: -1}`; `{orgId: 1, workflowId: 1, createdAt: -1}`; `{orgId: 1, status: 1}`; `{status: 1, lastProgressAt: 1}` (reconciler).
+The result of an execution is not stored; it is read from the runs of its output nodes. `tokenUsage` follows in Phase 8.
+
+Indexes: `{orgId: 1, idempotencyKey: 1}` unique; `{orgId: 1, _id: -1}`, `{orgId: 1, workflowId: 1, _id: -1}`, `{orgId: 1, status: 1, _id: -1}` (lists, cursor pagination by `_id`); `{workflowId: 1, status: 1, _id: 1}` (slots); `{nextCheckAt: 1}` partial on dates (reconciler).
 
 ### `node_runs`
 
-`orgId`, `executionId`, `nodeId`, `nodeType`, `status` (`pending|running|completed|failed|skipped|waiting_approval|cancelled`), `attempt`, `input` (resolved, redacted), `output`, `error`, `tokenUsage?`, `startedAt`, `finishedAt`, `durationMs`.
-Indexes: `{executionId: 1, nodeId: 1}` unique; `{orgId: 1, executionId: 1}`.
+One document per node and execution, created when the node becomes ready or is skipped.
 
-### `execution_logs`
+| Field                                               | Type                                                                        | Notes                                                                                                                          |
+| --------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| orgId, executionId, nodeId, nodeType                |                                                                             |                                                                                                                                |
+| status                                              | `pending\|running\|waiting_approval\|completed\|failed\|skipped\|cancelled` |                                                                                                                                |
+| attempt                                             | number                                                                      | counted against the retry policy; the API's `retryCount` is `attempt - 1`                                                      |
+| failedAttempts                                      | `[{attempt, startedAt, finishedAt, error}]`                                 | earlier attempts that were retried                                                                                             |
+| branch                                              | `true\|false\|approved\|rejected` \| null                                   |                                                                                                                                |
+| inputJson, outputJson                               | string \| null                                                              | JSON text: foreign keys such as `$x` or `a.b` survive unchanged. **Not redacted**; visible to every member of the organization |
+| error                                               | `{code, message}` \| null                                                   |                                                                                                                                |
+| availableAt                                         | Date \| null                                                                | earliest start (retry, delay)                                                                                                  |
+| jobId, redispatches                                 | string \| null, number                                                      | expected queue job; how often a lost one was replaced                                                                          |
+| leaseToken, leaseUntil, workerId                    |                                                                             | owner of the running attempt                                                                                                   |
+| recoveries                                          | number                                                                      | takeovers from dead workers (max 3)                                                                                            |
+| sideEffectAt                                        | Date \| null                                                                | set just before an external call                                                                                               |
+| startedAt, attemptStartedAt, finishedAt, durationMs |                                                                             |                                                                                                                                |
 
-`orgId`, `executionId`, `nodeId?`, `level`, `message`, `data?` (redacted), `ts`.
-Indexes: `{orgId: 1, executionId: 1, ts: 1}`; TTL on `ts` per plan retention (default 30 d).
+Indexes: `{executionId: 1, nodeId: 1}` unique (makes scheduling idempotent); `{orgId: 1, executionId: 1}`.
 
 ### `approvals`
 
-`orgId`, `executionId`, `nodeId`, `kind` (`node` | `tool_call`), `summary`, `payload` (what will happen), `status` (`pending|approved|rejected|expired`), `decidedBy?`, `decidedAt?`, `comment?`, `expiresAt`.
-Indexes: `{orgId: 1, status: 1, createdAt: -1}`; `{executionId: 1, nodeId: 1, kind: 1}`.
+`orgId`, `executionId`, `workflowId`, `nodeId`, `title`, `instructions`, `status` (`pending|approved|rejected|expired|cancelled`), `decidedBy`, `decidedAt`, `comment`, `expiresAt`.
+Indexes: `{executionId: 1, nodeId: 1}` unique; `{orgId: 1, status: 1, _id: -1}`; `{status: 1, expiresAt: 1}`. Phase 8 adds what tool-call approvals need.
+
+### `execution_logs` (planned)
+
+Not implemented: node runs already hold status, attempts, input, output and errors. Intended for agent steps in Phase 8: `orgId`, `executionId`, `nodeId?`, `level`, `message`, `data?` (redacted), `ts`, with a TTL per plan retention.
 
 ## 6. Messaging infrastructure
 
-### `outbox_events` (writers: API + workers; claimer: relay)
+### `outbox_events` ✅ Phase 7 (writers: API + worker; claimer: relay)
 
-`type`, `payload`, `jobId` (deterministic), `status` (`pending|publishing|published|failed`), `attempts`, `leaseUntil?`, `publishedAt?`, `lastError?`.
-Indexes: `{status: 1, createdAt: 1}`; `{jobId: 1}` unique; TTL on `publishedAt` (7 d).
+`type`, `payload` (validated against `shared/src/events.ts`), `jobId` (deterministic), `priority`, `runAt` (delay of the job), `status` (`pending|publishing|published|failed`), `attempts`, `availableAt` (pending: next try; publishing: end of the lease), `claimToken`, `publishedAt`, `lastError`.
+Indexes: `{jobId: 1}` unique; `{status: 1, availableAt: 1}`; TTL on `publishedAt` (7 d; unpublished rows never expire).
 
-### `processed_events` (inbound dedupe)
+### `processed_events` (planned, Phases 10 and 11)
 
-`source` (`github|razorpay|webhook:{publicId}|slack`), `eventId` (delivery id / event id), `receivedAt`.
-Indexes: `{source: 1, eventId: 1}` unique; TTL on `receivedAt` (14 d).
+For GitHub and Razorpay webhooks: `source`, `eventId`, `receivedAt`; `{source: 1, eventId: 1}` unique; TTL 14 d. Workflow webhooks do not need it: their delivery id is the execution's idempotency key.
 
 ## 7. Integrations & MCP (owner: API `integrations`; MCP server reads/decrypts credentials and writes audit)
 
@@ -283,7 +309,7 @@ erDiagram
   workflow_versions ||--o{ executions : pins
   executions ||--o{ node_runs : has
   executions ||--o{ approvals : may_need
-  executions ||--o{ execution_logs : has
+  executions |o--o{ executions : retried_as
   organizations ||--o{ integrations : connects
   integrations ||--|| integration_credentials : secures
   organizations ||--o{ payment_orders : pays

@@ -1,6 +1,6 @@
 # FlowForge AI — API Contracts
 
-> Status: §1 Health, §2 Auth, §3 Organizations (Phase 03) and §4 Workflows (Phase 05) are implemented. Everything else is planned. Implementing phases must update each entry to match reality (mark ✅ implemented). Request/response schemas are Zod schemas exported from `packages/shared` and are the single source of truth; this document summarizes them.
+> Status: §1 Health, §2 Auth, §3 Organizations (Phase 03), §4 Workflows (Phase 05), §5 Executions and the workflow webhook in §6 (Phase 07) are implemented. Everything else is planned. Implementing phases must update each entry to match reality (mark ✅ implemented). Request/response schemas are Zod schemas exported from `packages/shared` and are the single source of truth; this document summarizes them.
 
 ## Conventions
 
@@ -116,35 +116,57 @@ Schemas and DTOs: `packages/shared/src/workflows/api.ts`; definition format: `AR
 
 `WORKFLOW_INVALID` details (max 200) are `{code, message, path, nodeId?, edgeId?}`; `path` is relative to the node or edge. Codes: `WORKFLOW_ISSUE_CODES` in `workflows/validate.ts`.
 
-Until later phases: activation records intent but **nothing fires yet** (Phase 7), the webhook URL answers 404 (Phase 7), and workflows that use `ai.agent` or an HTTP `integrationId` can be drafted but not published, because no agent (Phase 8) or integration (Phase 10) exists to authorize. Those phases pass a real `WorkflowReferences` to `createApp`.
+Since Phase 7, activating a scheduled workflow registers its schedule (usually within a second) and activating a webhook workflow makes its URL work. `action.http` has the optional field `idempotent` (default `false`): set it when the target honours the `Idempotency-Key` header, and POST/PATCH requests are then repeated after ambiguous failures too.
 
-The Phase 06 web editor uses these same list, create, read, metadata update, draft, validate, publish, activate and deactivate contracts. Draft updates pass the loaded `revision` as `expectedRevision`; a `409` is surfaced as a stale-edit state and requires reloading before continuing. No execution request is sent from the editor because the execution API is not implemented yet.
+Until later phases, workflows that use `ai.agent` or an HTTP `integrationId` can be drafted but not published, because no agent (Phase 8) or integration (Phase 10) exists to authorize. Those phases pass a real `WorkflowReferences` to `createApp`.
+
+The Phase 06 web editor uses the list, create, read, update, draft, validate, publish, activate and deactivate contracts. Draft updates pass the loaded `revision` as `expectedRevision`; a `409` is shown as a stale-edit state. The editor does not call the execution API of §5 yet.
 
 Also changed: `DELETE /orgs/:orgId/workspaces/:workspaceId` answers `409` while the workspace contains workflows.
 
-## 5. Executions (Phase 7)
+## 5. Executions (✅ Phase 7)
 
-| Method | Path                                                 | Role | Notes                                                                                  |
-| ------ | ---------------------------------------------------- | ---- | -------------------------------------------------------------------------------------- |
-| POST   | `/orgs/:orgId/workflows/:id/executions`              | D    | header `Idempotency-Key`; `{input?}` → `202 {executionId}`; quota check                |
-| GET    | `/orgs/:orgId/executions?workflowId&status&from&to`  | V    | paginated                                                                              |
-| GET    | `/orgs/:orgId/executions/:execId`                    | V    | execution + node_runs                                                                  |
-| GET    | `/orgs/:orgId/executions/:execId/logs?nodeId&cursor` | V    |                                                                                        |
-| POST   | `/orgs/:orgId/executions/:execId/cancel`             | D    | → `202`                                                                                |
-| POST   | `/orgs/:orgId/executions/:execId/retry`              | D    | `{fromFailedNode: boolean}` → new execution reusing completed node outputs when `true` |
-| GET    | `/orgs/:orgId/approvals?status=pending`              | V    |                                                                                        |
-| POST   | `/orgs/:orgId/approvals/:id/decision`                | D    | `{decision: approved\|rejected, comment?}`                                             |
-| GET    | `/orgs/:orgId/queues/stats`                          | A    | waiting/active/failed/delayed counts per queue                                         |
+Schemas and DTOs: `packages/shared/src/executions.ts`. All paths are under `/orgs/:orgId`; same 401 → 404 → 403 pipeline as §4.
 
-## 6. Inbound webhooks (Phases 7, 10, 11) — no Bearer auth, signature auth
+| Method | Path                        | Role | Notes                                                                                                                                                                                                                                                                                                                                                              |
+| ------ | --------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| POST   | `/workflows/:id/executions` | D    | Header `Idempotency-Key` (8–128 of `A-Za-z0-9_.:-`) required. `{version?, input?}` → `202 {executionId, created}`. Runs the given, else the active, else the latest published version; the workflow need not be active. `409` nothing published, or key already used for a different request; `404` unknown version; input max 256,000 characters; 120/min per org |
+| GET    | `/executions`               | V    | `?workflowId&status&from&to&limit&cursor` → `{items: ExecutionSummaryDto[], nextCursor}`, newest first                                                                                                                                                                                                                                                             |
+| GET    | `/executions/stats`         | V    | Number of this organization's executions per status                                                                                                                                                                                                                                                                                                                |
+| GET    | `/executions/:id`           | V    | `ExecutionDto`: summary + `output` (by output node) + `nodes` (status, attempt, `retryCount`, `failedAttempts`, branch, input, output, error, times)                                                                                                                                                                                                               |
+| POST   | `/executions/:id/cancel`    | D    | `202`, also when already being cancelled; `409` when finished. Cancellation completes asynchronously                                                                                                                                                                                                                                                               |
+| POST   | `/executions/:id/retry`     | D    | `Idempotency-Key` required. `{fromFailedNode?: true}` → `202 {executionId, created}`: a new execution of the same version and trigger payload, keeping results of completed nodes unless `false`. `409` unless the original is failed or cancelled, or if its workflow was deleted                                                                                 |
+| GET    | `/approvals`                | V    | `?status&limit&cursor` → `{items: ApprovalDto[], nextCursor}`                                                                                                                                                                                                                                                                                                      |
+| POST   | `/approvals/:id/decision`   | D    | `{decision: 'approved'\|'rejected', comment?}` → `ApprovalDto`; `409` if already decided, expired or cancelled                                                                                                                                                                                                                                                     |
 
-| Method | Path                         | Verification                                                                                                           |
-| ------ | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| POST   | `/hooks/workflows/:publicId` | `X-FlowForge-Signature: sha256=<hmac(body)>` + `X-FlowForge-Timestamp` (±5 min); dedupe by `X-FlowForge-Delivery`      |
-| POST   | `/hooks/github`              | `X-Hub-Signature-256`; dedupe `X-GitHub-Delivery`; routes `pull_request`, `push` to active workflows of the owning org |
-| POST   | `/hooks/razorpay`            | `X-Razorpay-Signature` (HMAC-SHA256 with webhook secret); dedupe by event id                                           |
+`created: false` means the key was seen before and `executionId` is the execution it started then.
+
+Differences from the plan: no `/executions/:id/logs` (nothing writes logs yet). `/queues/stats` became `/executions/stats`, because queue counts cover all organizations; operators read them from the worker's `GET /stats`. Monthly execution quotas follow in Phase 11.
+
+## 6. Inbound webhooks — no Bearer auth, signature auth
+
+| Method | Path                            | Verification                                                                                                           |
+| ------ | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| POST   | `/hooks/workflows/:publicId` ✅ | see below                                                                                                              |
+| POST   | `/hooks/github` (Phase 10)      | `X-Hub-Signature-256`; dedupe `X-GitHub-Delivery`; routes `pull_request`, `push` to active workflows of the owning org |
+| POST   | `/hooks/razorpay` (Phase 11)    | `X-Razorpay-Signature` (HMAC-SHA256 with webhook secret); dedupe by event id                                           |
 
 All return `202` quickly after persisting; work happens via outbox.
+
+### Calling a workflow webhook (✅ Phase 7)
+
+| Header                  | Value                                                                                         |
+| ----------------------- | --------------------------------------------------------------------------------------------- |
+| `X-FlowForge-Timestamp` | Unix time in seconds, at most 5 minutes off                                                   |
+| `X-FlowForge-Delivery`  | Unique id of the event (8–128 of `A-Za-z0-9_.:-`); send the same id when repeating a delivery |
+| `X-FlowForge-Signature` | `sha256=` + hex `HMAC-SHA256(secret, "<timestamp>.<delivery>.<raw body>")`                    |
+
+```js
+const signature =
+  'sha256=' + createHmac('sha256', secret).update(`${timestamp}.${delivery}.${body}`).digest('hex');
+```
+
+`202 {executionId, created}`; a repeated delivery id returns the first execution (`409` if the body differs). `401` wrong signature or timestamp, `404` unknown or inactive webhook, `400` malformed JSON or delivery id, `413` over 1 MB, `429` over 300/min per endpoint. The workflow sees `trigger.body`, `trigger.query`, `trigger.headers` (without credentials and signature) and `trigger.deliveryId`. **Query string and other headers are not signed**: do not base decisions on them.
 
 ## 7. Agents (Phase 8)
 
@@ -193,7 +215,7 @@ The client never sends a price or discount; any such field is rejected by schema
 | GET    | `/orgs/:orgId/analytics/workflows/:id?from&to` | V                                                  |
 | GET    | `/orgs/:orgId/analytics/agents?from&to`        | V — runs, failures, avg tokens, avg latency        |
 
-## 11. Socket.IO (Phase 7 server, Phase 12 client)
+## 11. Socket.IO (planned: server and client in Phase 12)
 
 Path `/socket.io`, handshake `auth: { token: <accessToken> }`.
 
@@ -210,3 +232,5 @@ Path `/socket.io`, handshake `auth: { token: <accessToken> }`.
 ## 12. Internal (not exposed through ingress)
 
 MCP server: `POST /mcp/{flowforge|github|slack}` — MCP Streamable HTTP; `Authorization: Bearer <service JWT>` signed with `INTERNAL_SERVICE_JWT_SECRET`, claims `{orgId, executionId, nodeId, agentId, allowedTools[], exp ≤ 15 min}`.
+
+Execution worker (✅ Phase 7), on `EXECUTION_WORKER_HEALTH_PORT`, unauthenticated and for operators only: `GET /healthz`, `GET /readyz`, and `GET /stats` → `{queues: {<queue>: {waiting, prioritized, active, delayed, completed, failed, …}}, outbox: {unpublished, failed, oldestAgeSeconds}}`. Worth an alert: `outbox.oldestAgeSeconds` rising (Redis or relay trouble), `outbox.failed` > 0, growing `dead-letter.waiting`.

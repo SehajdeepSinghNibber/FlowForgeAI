@@ -434,6 +434,10 @@
                   "failOnErrorStatus": {
                     "default": true,
                     "type": "boolean"
+                  },
+                  "idempotent": {
+                    "default": false,
+                    "type": "boolean"
                   }
                 },
                 "required": [

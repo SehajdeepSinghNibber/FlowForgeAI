@@ -262,3 +262,62 @@ The API now also needs `CREDENTIALS_ENCRYPTION_KEYS` and `CREDENTIALS_ACTIVE_KEY
 Manual execution and real node-status updates require the Phase 07 execution API and event stream. AI-agent and integration validation also remains blocked until those domain APIs are implemented.
 
 **Recommended commit:** `feat(web): add API-backed React Flow workflow builder`
+
+## 2026-12-11 — Phase 07: Distributed execution engine
+
+**Assigned to:** Claude Code
+**Scope:** Asynchronous execution of published workflows. Backend only; no frontend changes.
+
+### Work completed
+
+- **Contracts:** job and outbox schemas (`shared/events.ts`), statuses, error codes and DTOs (`shared/executions.ts`), template resolution.
+- **Persistence:** `executions`, `node_runs`, `approvals`, `outbox_events`.
+- **Worker:** outbox relay, orchestration, node execution with leases and fencing, database-driven retries, dead letters, reconciler, schedules, graceful shutdown, `/stats`.
+- **Nodes:** HTTP (with SSRF guard), condition, delay, approval, output.
+- **API:** start, list, read, statistics, cancel, retry, approvals, signed workflow webhooks; two rate limits; two audit actions.
+
+### Decisions and deviations from the plan
+
+1. MongoDB is the only source of truth; jobs carry ids. Any job may be lost or delivered repeatedly.
+2. The relay polls and is woken in-process; no change stream.
+3. Node retries are scheduled in MongoDB, not by BullMQ. BullMQ attempts cover infrastructure errors only.
+4. POST and PATCH are not repeated after an ambiguous failure unless the node sets the new field `idempotent: true`. The editor writes a retry policy on every HTTP node, so a policy alone is no consent to duplicates.
+5. The reconciler runs on a timer in the worker; the planned `maintenance` queue does not exist.
+6. `workflow.schedule_changed` replaces the planned activated/deactivated events: the handler reads the current state, so the order of events does not matter.
+7. The webhook delivery id is part of the signature.
+8. `/queues/stats` became `/executions/stats` per organization; global queue figures are on the worker's internal port.
+9. `connectMongo()` waits for the indexes of all models, because unique indexes carry the guarantees.
+10. New dependencies: `bullmq`, `ioredis`, `mongoose` in the worker.
+
+### Tests
+
+132 unit and 127 integration tests pass (three runs). Eight safeguards were confirmed by mutation. Details in `TESTING.md` §5.
+
+### Required action
+
+During this phase the `MONGODB_URI` in `.env` pointed to another project's remote database, and a running dev worker used it, so FlowForge collections and indexes were probably created there. The owner changed it to a dedicated `FlowForgeAi` database on 2026-12-11. Remaining: restart dev services started before the change, check the old database for FlowForge collections, and add `JWT_ACCESS_SECRET`, `COOKIE_SECRET`, `CREDENTIALS_ENCRYPTION_KEYS` and `CREDENTIALS_ACTIVE_KEY_ID` (see `.env.example`), without which the API does not start.
+
+### Not implemented
+
+- `ai.agent` nodes (Phase 8), integration credentials for HTTP nodes and Slack (Phases 9, 10).
+- Realtime updates and the web app's "Run now" and execution screens (Phase 12).
+- `execution_logs`, retention of executions, monthly quotas (Phase 11), concurrency limits per organization (only per workflow).
+
+### For the next phases
+
+- **08:** add the queue `ai-node-executions`, route `ai.agent` to it in the relay, reuse claim, lease and settle from `run-node.ts`; decide whether agent configuration is pinned per execution.
+- **12:** poll `GET /executions/:id` or add Socket.IO; send a fresh `Idempotency-Key` per click and reuse it for network retries; offer `idempotent` in the HTTP node form.
+- **13:** `terminationGracePeriodSeconds` ≥ 60 for the worker; keep its port internal; verify SIGTERM on Linux.
+
+**Recommended commit:** `feat(engine): add distributed execution engine with outbox, retries and recovery`
+
+### Review of the phase (2026-12-11)
+
+The engine was checked against the assignment. Four defects were found, reproduced by tests and fixed:
+
+1. **Execution stuck forever:** if a worker's clock was ahead, it stopped a node at the deadline while the worker advancing the execution still considered it in time. The execution then stayed in `waiting_approval` with no further check. It now ends with `EXECUTION_TIMEOUT`.
+2. **Possible duplicate effect:** a POST was repeated after any 503, but proxies also send 503 after forwarding a request. It is now repeated only after a 503 with `Retry-After`, or with `idempotent: true`.
+3. **Lost information:** a POST aborted in flight by cancellation or timeout left no trace that it may have been processed. The cancelled node now carries `OUTCOME_UNKNOWN`.
+4. **Needless failure:** a POST that had not been sent when the shutdown grace period ended failed the execution. It is now handed to another worker.
+
+Also added: a test for MongoDB failing while a result is stored. Totals: 132 unit and 131 integration tests.
